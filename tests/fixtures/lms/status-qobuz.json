@@ -1,0 +1,8 @@
+{"id":1,"method":"slim.request","params":["02:5a:11:00:00:01",["status","-","1","tags:aAlcKdtJNx"]],
+ "result":{"player_name":"ClairesStreamer","player_connected":1,"power":1,"mode":"play","remote":1,
+  "current_title":"Hope There's Someone","time":41.7,"rate":1,"duration":259,"can_seek":1,
+  "mixer volume":50,"playlist_cur_index":"0","playlist_timestamp":1764414100.5,"playlist_tracks":10,
+  "playlist_loop":[{"playlist index":0,"id":"-96524184","title":"Hope There's Someone",
+   "artist":"Antony and the Johnsons","album":"I Am a Bird Now","duration":259,"tracknum":"1",
+   "coverid":"-96524184","artwork_url":"https://static.qobuz.com/images/covers/80/12/0656605311280_600.jpg",
+   "remote":1}]}}

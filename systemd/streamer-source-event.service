@@ -1,0 +1,15 @@
+[Unit]
+Description=Source arbiter (MPD/Spotify/LMS: last one started wins) + display state
+After=soloist.service squeezelite.service mpd.service network-online.target
+
+[Service]
+# Optional: STREAMER_SOURCE_PREEMPT=stop (pre-empted players stop instead of pause).
+EnvironmentFile=-/etc/default/streamer-source
+ExecStart=/usr/local/bin/streamer-source-event
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+# Old name (Spotify-only watcher); `systemctl enable` links it to this unit.
+Alias=streamer-soloist-event.service

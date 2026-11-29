@@ -1,0 +1,52 @@
+#!/bin/bash
+# Start squeezelite (LMS player) from /etc/default/squeezelite.
+# Used as ExecStart by systemd/squeezelite.service.d/10-streamer.conf, so the
+# Debian unit's user/group and restart settings stay, but the command line is
+# built here: "-s" only when a server is set (empty = autodiscovery), a fixed
+# player MAC, and "-C" so the DAC is released when idle.
+# STREAMER_SQUEEZELITE_DRYRUN=1 prints the command instead of running it.
+set -u
+CONF="${STREAMER_SQUEEZELITE_CONF:-/etc/default/squeezelite}"
+MACHINE_ID="${STREAMER_MACHINE_ID_FILE:-/etc/machine-id}"
+AUDIO_DEFAULTS="${STREAMER_AUDIO_DEFAULTS:-/etc/default/streamer-audio}"
+
+SL_NAME="ClairesStreamer"
+SL_SOUNDCARD="streamer_out"
+SL_MAC=""
+SB_SERVER_IP=""
+SL_IDLE_CLOSE="5"
+SL_BUFFER=""
+SL_ALSA_PARAMS=""
+SB_EXTRA_ARGS=""
+# shellcheck source=/dev/null
+[ -r "$CONF" ] && . "$CONF"
+# Bit-perfect mode (hi-res plan): only one player can hold the DAC, so play to
+# the card itself at the track's own rate and let go of it after 1 s idle.
+AUDIO_MODE="$(sed -n 's/^AUDIO_MODE=["'\'']\{0,1\}\([a-z]*\).*/\1/p' "$AUDIO_DEFAULTS" 2>/dev/null | tail -1)"
+if [ "$AUDIO_MODE" = exclusive ]; then
+    SL_SOUNDCARD="streamer_hw"
+    SL_IDLE_CLOSE="1"
+fi
+
+# Same derivation as streamer-config / streamer-source-event (locally administered MAC).
+derived_mac() {
+    local h
+    h="$(printf 'streamer-squeezelite:%s' "$(tr -d '[:space:]' < "$MACHINE_ID" 2>/dev/null)" | sha256sum | cut -c1-10)"
+    printf '02:%s:%s:%s:%s:%s\n' "${h:0:2}" "${h:2:2}" "${h:4:2}" "${h:6:2}" "${h:8:2}"
+}
+[[ "$SL_MAC" =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]] || SL_MAC="$(derived_mac)"
+
+args=(-o "${SL_SOUNDCARD:-streamer_out}" -n "${SL_NAME:-ClairesStreamer}" -m "$SL_MAC")
+[[ "$SL_IDLE_CLOSE" =~ ^[0-9]+$ ]] && [ "$SL_IDLE_CLOSE" -gt 0 ] && args+=(-C "$SL_IDLE_CLOSE")
+[ -n "$SB_SERVER_IP" ] && args+=(-s "$SB_SERVER_IP")
+[ -n "$SL_BUFFER" ] && args+=(-b "$SL_BUFFER")
+[ -n "$SL_ALSA_PARAMS" ] && args+=(-a "$SL_ALSA_PARAMS")
+# Word splitting is intended: extra args are a plain option list.
+# shellcheck disable=SC2206
+[ -n "$SB_EXTRA_ARGS" ] && args+=($SB_EXTRA_ARGS)
+
+if [ "${STREAMER_SQUEEZELITE_DRYRUN:-}" = 1 ]; then
+    printf '%q ' /usr/bin/squeezelite "${args[@]}"; echo
+    exit 0
+fi
+exec /usr/bin/squeezelite "${args[@]}"

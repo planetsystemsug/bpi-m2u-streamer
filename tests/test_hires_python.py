@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Unit tests for the hi-res parts that are Python: the exclusive-mode hand-over
-in streamer-soloist-event and the display's format label. MPD, Soloist,
+in streamer-source-event and the display's format label. MPD, Soloist,
 PulseAudio and the sound card are replaced by fakes; nothing touches the system.
 
 Run: python3 -B tests/test_hires_python.py
@@ -20,14 +20,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def load_event_module():
-    loader = importlib.machinery.SourceFileLoader('soloist_event', str(ROOT / 'bin' / 'streamer-soloist-event'))
-    spec = importlib.util.spec_from_loader('soloist_event', loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
-
-
 def load_display_functions():
     """The display app lives in a heredoc of deploy_music_display.sh and needs
     PIL; pull out just the pure helper functions."""
@@ -41,150 +33,135 @@ def load_display_functions():
     return ns
 
 
-class FakeWorld:
-    """MPD + Soloist + card state, wired into the module's helpers."""
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_sources import Env, MAC  # noqa: E402  (DRYRUN arbiter on fixtures)
 
-    def __init__(self, mod, tmp):
-        self.mod = mod
-        self.mpd = {'state': 'stop', 'song': '3', 'elapsed': '61.500'}
-        self.cmds = []          # MPD protocol commands
-        self.ext = []           # external commands (soloist ctl, pactl, mpc)
-        self.device_busy_polls = 0
-        mod.FLAG = os.path.join(tmp, 'flag')
-        mod.AUDIO_MARKER = os.path.join(tmp, 'marker')
-        Path(mod.AUDIO_MARKER).write_text('CARD=1\nHW=1\nMODE=exclusive\nRATE=native\nFORMAT=S32_LE\n')
-        mod.mpd_command = self.mpd_command
-        mod.run_cmd = lambda args: self.ext.append(args)
-        mod.run_cmd_env = lambda args, env: self.ext.append(args)
-        mod.device_free = self.device_free
-        mod.time = types.SimpleNamespace(monotonic=self.clock, sleep=self.sleep, time=lambda: 0)
-        self.t = 0.0
+SP_PAUSE = 'soloist ctl -D /var/lib/soloist pause'
 
-    def clock(self):
-        return self.t
 
-    def sleep(self, s):
-        self.t += s
+class FakeMpd:
+    """MPD protocol replies for the exclusive-mode code paths of streamer-source-event."""
 
-    def device_free(self, hw=None):
-        if self.device_busy_polls > 0:
-            self.device_busy_polls -= 1
-            return False
-        return True
+    def __init__(self):
+        self.st = {'state': 'play', 'song': '3', 'elapsed': '61.500'}
+        self.cmds = []
 
-    def mpd_command(self, *cmds):
+    def __call__(self, *cmds):
         out = {}
         for c in cmds:
             self.cmds.append(c)
             if c == 'status':
-                out.update({k: v for k, v in self.mpd.items() if v is not None})
+                out.update(self.st)
             elif c == 'stop':
-                self.mpd['state'] = 'stop'
+                self.st['state'] = 'stop'
             elif c == 'play' or c.startswith('seek '):
-                self.mpd['state'] = 'play'
+                self.st['state'] = 'play'
             elif c == 'clearerror':
-                self.mpd.pop('error', None)
+                self.st.pop('error', None)
         return out
-
-    def spotify(self, status, active=True):
-        self.mod.cur.update(logged_in=True, is_active=active, status=status)
 
 
 class ExclusiveArbiter(unittest.TestCase):
+    """Bit-perfect mode in the generic arbiter: stop instead of pause, saved
+    position, paused MPD releases the DAC, busy-device hand-over."""
+
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.mod = load_event_module()
-        self.w = FakeWorld(self.mod, self.tmp.name)
+        self.env = Env()
+        self.mod = self.env.mod
+        self.marker = self.env.tmp / 'marker'
+        self.marker.write_text('CARD=1\nHW=1\nMODE=exclusive\nRATE=native\nFORMAT=S32_LE\n')
+        self.mod.AUDIO_MARKER = str(self.marker)
+        self.mpd = FakeMpd()
+        self.mod.mpd_command = self.mpd
+        self.busy = 0
+        self.mod.device_free = self.device_free
+        self.mod.time.sleep = lambda s: None
+        self.mpd_obj = self.env.arb.by_name['mpd']
 
     def tearDown(self):
-        self.tmp.cleanup()
+        self.env.close()
+
+    def device_free(self, hw=None):
+        if self.busy > 0:
+            self.busy -= 1
+            return False
+        return True
 
     def test_mode_from_marker(self):
         self.assertTrue(self.mod.exclusive())
-        Path(self.mod.AUDIO_MARKER).write_text('MODE=shared\nRATE=96000\n')
+        self.marker.write_text('MODE=shared\nRATE=96000\n')
         self.assertFalse(self.mod.exclusive())
-        os.unlink(self.mod.AUDIO_MARKER)
+        self.marker.unlink()
         self.assertFalse(self.mod.exclusive())
 
     def test_spotify_start_stops_mpd_and_remembers_position(self):
-        self.w.mpd['state'] = 'play'
-        self.w.spotify('playing')
-        self.w.device_busy_polls = 2            # MPD takes a moment to close the device
-        self.mod.arbitrate_exclusive(True, False)
-        self.assertIn('stop', self.w.cmds)
-        self.assertNotIn('pause', self.w.cmds)  # pause would keep the device open
-        self.assertEqual(json.loads(Path(self.mod.FLAG).read_text()), {'song': '3', 'elapsed': '61.500'})
-        self.assertIn(['pactl', 'suspend-sink', 'soloist-sink', '0'], self.w.ext)
+        e = self.env
+        e.set(mpd='playing'); e.tick()
+        e.set(mpd='playing', spotify='playing')
+        self.busy = 2                       # MPD takes a moment to close the device
+        e.tick()
+        self.assertIn('stop', self.mpd.cmds)
+        self.assertNotIn('mpc -q pause', e.commands())     # pause would keep the device open
+        self.assertEqual(self.mpd_obj.saved_position(), ('3', 61.5))
+        self.assertIn('pactl suspend-sink soloist-sink 0', e.commands())
+        self.assertEqual(e.flag_names(), ['mpd-paused-by-spotify', 'mpd-resume.json'])
 
     def test_paused_mpd_is_stopped_but_not_resumed_later(self):
-        self.w.mpd['state'] = 'pause'
-        self.mod.arbitrate_exclusive(True, False)
-        self.assertIn('stop', self.w.cmds)
-        self.assertFalse(os.path.exists(self.mod.FLAG))
+        e = self.env
+        e.set(mpd='paused'); e.tick()
+        e.set(mpd='paused', spotify='playing'); e.tick()
+        self.assertIn('stop', self.mpd.cmds)
+        self.assertNotIn('mpd-paused-by-spotify', e.flag_names())
 
     def test_resume_after_spotify_session_ends(self):
-        self.w.mpd['state'] = 'play'
-        self.w.spotify('playing')
-        self.mod.arbitrate_exclusive(True, False)
-        self.w.mpd['state'] = 'stop'
-        self.w.cmds.clear()
-        self.w.spotify('paused')                # paused: Spotify may come back, MPD waits
-        self.mod.arbitrate_exclusive(False, True)
-        self.assertFalse(any(c.startswith('seek') or c == 'play' for c in self.w.cmds))
-        self.w.spotify('idle', active=False)
-        self.w.device_busy_polls = 3            # PulseAudio suspends after 1 s idle
-        self.mod.arbitrate_exclusive(False, False)
-        self.assertIn('seek 3 61.500', self.w.cmds)
-        self.assertFalse(os.path.exists(self.mod.FLAG))
+        e = self.env
+        e.set(mpd='playing'); e.tick()
+        e.set(mpd='playing', spotify='playing'); e.tick()
+        self.mpd.cmds.clear()
+        e.set(mpd='stopped', spotify='paused'); e.tick()   # paused: Spotify may come back
+        self.assertFalse(any(c.startswith('seek') or c == 'play' for c in self.mpd.cmds))
+        e.set(mpd='stopped', spotify='idle')
+        self.busy = 3                       # PulseAudio suspends after 1 s idle
+        e.tick()
+        self.assertIn('seek 3 61.500', self.mpd.cmds)
+        self.assertEqual(e.flag_names(), [])
 
     def test_mpd_start_while_spotify_plays_hands_over(self):
-        # The user presses play in an MPD client; the DAC is held by PulseAudio.
-        self.w.spotify('playing')
-        self.w.mpd.update(state='pause', error='Failed to open "DAC" (alsa); Device or resource busy')
-        Path(self.mod.FLAG).write_text('{}')
-        self.mod.arbitrate_exclusive(True, True)
-        self.assertIn(['soloist', 'ctl', '-D', self.mod.DATA_DIR, 'pause'], self.w.ext)
-        self.assertIn('clearerror', self.w.cmds)
-        self.assertIn('play', self.w.cmds)
-        self.assertEqual(self.w.mpd['state'], 'play')
-        self.assertFalse(os.path.exists(self.mod.FLAG))
-
-    def test_busy_error_without_spotify_retries_once(self):
-        # Remote "source" key: Spotify was paused and MPD started immediately.
-        self.w.spotify('paused')
-        self.w.mpd.update(state='pause', error='Failed to open ALSA device "streamer_hw": Device or resource busy')
-        self.mod.arbitrate_exclusive(False, True)
-        self.assertEqual(self.w.ext, [])        # Spotify is not touched
-        self.assertIn('play', self.w.cmds)
+        e = self.env
+        e.set(spotify='playing'); e.tick()
+        (e.fix / 'mpc-status.txt').write_text(
+            'Artist B - Song B\n[paused]  #3/12   1:02/4:10 (24%)\n'
+            'ERROR: Failed to open "DAC" (alsa); Device or resource busy\n')
+        e.tick()
+        self.assertIn(SP_PAUSE, e.commands())
+        self.assertEqual(self.mpd.cmds[-3:-1], ['clearerror', 'play'])
 
     def test_persistent_busy_is_cleared_not_looped(self):
-        self.w.spotify('idle', active=False)
-        self.w.mpd['error'] = 'Device or resource busy'
-        orig = self.w.mpd_command
+        e = self.env
+        (e.fix / 'mpc-status.txt').write_text('[paused]  #3/12   1:02/4:10 (24%)\nERROR: Device or resource busy\n')
+        orig = self.mpd.__call__
 
         def stubborn(*cmds):
             out = orig(*cmds)
-            if 'play' in cmds:
-                self.w.mpd['error'] = 'Device or resource busy'
+            if 'status' in cmds:
+                out['error'] = 'Device or resource busy'
             return out
-        self.w.mpd_command = stubborn
         self.mod.mpd_command = stubborn
-        self.mod.arbitrate_exclusive(False, False)
-        self.assertEqual(self.w.cmds[-1], 'clearerror')
-        self.assertNotIn('error', self.w.mpd)
+        e.tick()
+        self.assertEqual(self.mpd.cmds[-1], 'clearerror')
 
-    def test_last_started_wins_when_mpd_plays(self):
-        self.w.spotify('playing')
-        self.w.mpd['state'] = 'play'
-        self.mod.arbitrate_exclusive(True, True)
-        self.assertIn(['soloist', 'ctl', '-D', self.mod.DATA_DIR, 'pause'], self.w.ext)
+    def test_lms_is_stopped_not_paused(self):
+        e = self.env
+        e.set(lms='local-album'); e.tick()
+        e.set(lms='local-album', spotify='playing'); e.tick()
+        self.assertIn('lms ' + json.dumps([MAC, ['stop']]), e.commands())
 
-    def test_shared_flag_file_is_compatible(self):
-        Path(self.mod.FLAG).write_text('')      # written by the shared-mode code path
-        self.assertIsNone(self.mod.read_flag())
-        self.w.spotify('idle', active=False)
-        self.mod.arbitrate_exclusive(False, False)
-        self.assertIn('play', self.w.cmds)
+    def test_shared_mode_still_pauses(self):
+        e = self.env
+        self.marker.write_text('MODE=shared\nRATE=96000\n')
+        e.set(mpd='playing'); e.tick()
+        e.set(mpd='playing', spotify='playing'); e.tick()
+        self.assertEqual(e.commands(), ['mpc -q pause'])
 
 
 class DisplayFormat(unittest.TestCase):

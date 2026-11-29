@@ -137,8 +137,9 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 CONFIG_PATH = Path('/etc/music-display/config.json')
 STATE_PATH = Path('/var/lib/music-display/spotify.json')
+LMS_STATE_PATH = Path('/var/lib/music-display/lms.json')
 CACHE_DIR = Path('/var/cache/music-display')
-SOLOIST_DATA_DIR = '/var/lib/soloist'   # same data dir as soloist.service / streamer-soloist-event
+SOLOIST_DATA_DIR = '/var/lib/soloist'   # same data dir as soloist.service / streamer-source-event
 AUDIO_MARKER = Path('/run/streamer-audio-active')   # mode/rate/format written by streamer-audio-default.sh
 SPOTIFY_FORMAT = '44.1/16'              # Soloist always delivers 44.1 kHz (Ogg Vorbis 320)
 WIDTH, HEIGHT = 480, 320
@@ -276,6 +277,7 @@ def read_config():
         'poll_seconds': 1.0,
         'mpd': {'host': '127.0.0.1', 'port': 6600, 'password': ''},
         'spotify_state': str(STATE_PATH),
+        'lms_state': str(LMS_STATE_PATH),
     }
     try:
         user = json.loads(CONFIG_PATH.read_text())
@@ -477,30 +479,73 @@ def mpd_artwork(cfg, file_name):
     return None
 
 
-def read_spotify_state(path):
+STATE_FILE_SOURCES = (('spotify_state', 'Spotify', str(STATE_PATH)),
+                      ('lms_state', 'LMS', str(LMS_STATE_PATH)))
+STATE_RANK = {'play': 2, 'pause': 1}
+
+
+def read_state_file(path, source='Spotify'):
+    """A state file written by streamer-source-event (spotify.json, lms.json)."""
     try:
         state = json.loads(Path(path).read_text())
         if time.time() - float(state.get('updated', 0)) > 6 * 3600:
             return None
-        state.setdefault('source', 'Spotify')
+        state.setdefault('source', source)
         state.setdefault('state', 'stop')
         state.setdefault('position', 0)
         state.setdefault('duration', 0)
         state.setdefault('art_urls', [])
         if state.get('state') in ('play', 'pause'):
-            state.setdefault('format', SPOTIFY_FORMAT + output_suffix('44100'))
-        state['track_key'] = 'spotify:' + str(state.get('track_id') or (
+            if state['source'] == 'Spotify':
+                state.setdefault('format', SPOTIFY_FORMAT + output_suffix('44100'))
+            elif state.get('audio'):
+                # LMS: codec + rate/bits from the watcher (samplerate/samplesize tags)
+                codec = str(state.get('codec') or '').lower()
+                codec = {'flc': 'flac', 'alc': 'alac', 'ops': 'opus', 'aif': 'aiff'}.get(codec, codec)
+                label = format_label('x.' + codec, state['audio'])
+                state.setdefault('format', label + output_suffix(state['audio']))
+        # The art cache is keyed by track_key; for LMS radio the watcher puts
+        # station + stream title into track_id, so the cover follows the title.
+        state['track_key'] = str(state['source']).lower() + ':' + str(state.get('track_id') or (
             state.get('title', '') + '|' + state.get('artist', '') + '|' + state.get('album', '')
         ))
         if state.get('state') == 'play':
             state['position'] = float(state.get('position', 0)) + max(0, time.time() - float(state.get('updated', time.time())))
+            duration = float(state.get('duration') or 0)
+            if duration > 0:
+                state['position'] = min(state['position'], duration)
         return state
     except Exception:
         return None
 
 
+def read_spotify_state(path):
+    return read_state_file(path, 'Spotify')
+
+
+def file_snapshots(cfg, only=None):
+    out = []
+    for key, source, default in STATE_FILE_SOURCES:
+        if only and source.lower() != only:
+            continue
+        path = cfg.get(key) or (cfg.get('librespot_state') if key == 'spotify_state' else None) or default
+        state = read_state_file(path, source)
+        if state:
+            out.append(state)
+    return out
+
+
+def best_file_snapshot(states):
+    """play > pause > stop; on a tie the most recently updated file wins."""
+    if not states:
+        return None
+    return max(states, key=lambda s: (STATE_RANK.get(str(s.get('state')), 0), float(s.get('updated') or 0)))
+
+
 def select_snapshot(cfg):
     source = str(cfg.get('source', 'auto')).lower()
+    if source == 'librespot':
+        source = 'spotify'
     mpd = None
     if source in ('auto', 'mpd'):
         try:
@@ -509,19 +554,19 @@ def select_snapshot(cfg):
             pass
     if source == 'mpd':
         return mpd or idle_snapshot()
-    if source in ('auto', 'librespot', 'spotify'):
-        # 'librespot_state' is the pre-Soloist config key; still honoured.
-        spotify = read_spotify_state(cfg.get('spotify_state') or cfg.get('librespot_state') or str(STATE_PATH))
-        if source != 'auto':
-            return spotify or idle_snapshot()
-        if spotify and spotify.get('state') == 'play':
-            return spotify
-        if mpd and mpd.get('state') == 'play':
-            return mpd
-        if spotify and spotify.get('state') in ('play', 'pause'):
-            return spotify
-        return mpd or spotify or idle_snapshot()
-    return idle_snapshot()
+    if source in ('spotify', 'lms'):
+        return best_file_snapshot(file_snapshots(cfg, source)) or idle_snapshot()
+    if source != 'auto':
+        return idle_snapshot()
+    # 'librespot_state' is the pre-Soloist config key; still honoured.
+    other = best_file_snapshot(file_snapshots(cfg))
+    if other and other.get('state') == 'play':
+        return other
+    if mpd and mpd.get('state') == 'play':
+        return mpd
+    if other and other.get('state') == 'pause':
+        return other
+    return mpd or other or idle_snapshot()
 
 
 def idle_snapshot():
@@ -635,6 +680,21 @@ tap_event = threading.Event()                 # any touch: wake the idle screen
 touch_state = {'visible': False, 'menu': False, 'source': '', 'state': 'stop'}
 
 
+def lms_request(server, player, command):
+    if not server or not player:
+        print('LMS command ignored: no server/player known yet', flush=True)
+        return None
+    body = json.dumps({'id': 1, 'method': 'slim.request', 'params': [player, command]}).encode()
+    host, _, port = str(server).rpartition(':')
+    host = f'[{host}]' if ':' in host else host
+    req = urllib.request.Request(f'http://{host}:{port}/jsonrpc.js', data=body,
+                                 headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=4) as response:
+        reply = response.read(65536)
+    print(f'LMS {command}: {reply[:80]!r}', flush=True)
+    return reply
+
+
 def toggle_playback(cfg):
     source = str(touch_state['source']).lower()
     playing = touch_state['state'] == 'play'
@@ -649,6 +709,10 @@ def toggle_playback(cfg):
                 print(f'MPD {cmd.decode().strip()}: {reply}', flush=True)
             finally:
                 sock.close()
+        elif source == 'lms':
+            # JSON-RPC pause toggle on the server/player that streamer-source-event wrote into lms.json.
+            lms_request(touch_state.get('lms_server'), touch_state.get('lms_player'),
+                        ['pause', '1' if playing else '0'] if touch_state['state'] in ('play', 'pause') else ['play'])
         elif source:
             action = 'pause' if playing else 'play'
             result = subprocess.run(['/usr/local/bin/soloist', 'ctl', '-D', SOLOIST_DATA_DIR, action],
@@ -1233,7 +1297,8 @@ def main():
                 last_key = key
 
             state = str(snapshot.get('state', 'stop')).lower()
-            touch_state.update(source=str(snapshot.get('source') or '').lower(), state=state, visible=False)
+            touch_state.update(source=str(snapshot.get('source') or '').lower(), state=state, visible=False,
+                               lms_server=snapshot.get('server'), lms_player=snapshot.get('player_id'))
 
             # Setup menu: handle queued taps / remote keys; while it is open it replaces the track view.
             while True:
@@ -1399,7 +1464,8 @@ if [[ ! -e "$CFG" ]]; then
     "port": 6600,
     "password": ""
   },
-  "spotify_state": "/var/lib/music-display/spotify.json"
+  "spotify_state": "/var/lib/music-display/spotify.json",
+  "lms_state": "/var/lib/music-display/lms.json"
 }
 JSON
     chmod 0644 "$CFG"
@@ -1417,6 +1483,7 @@ legacy = cfg.pop("librespot_state", None)
 if legacy and "spotify_state" not in cfg:
     cfg["spotify_state"] = "/var/lib/music-display/spotify.json"
 cfg.setdefault("spotify_state", "/var/lib/music-display/spotify.json")
+cfg.setdefault("lms_state", "/var/lib/music-display/lms.json")
 cfg.setdefault("poll_seconds", 2.0)
 p.write_text(json.dumps(cfg, indent=2) + "\n")
 PY
@@ -1520,8 +1587,8 @@ echo "Logs:    journalctl -fu music-display.service"
 echo "Config:  $CFG"
 echo "Cursor:  disabled via $CURSOR_DROPIN"
 echo
-echo "Spotify: state is written to /var/lib/music-display/spotify.json by"
-echo "/usr/local/bin/streamer-soloist-event (Soloist event watcher)."
+echo "Spotify/LMS: state is written to /var/lib/music-display/{spotify,lms}.json by"
+echo "/usr/local/bin/streamer-source-event (source arbiter)."
 echo
 echo "Idle behaviour: pause/stop = circular 96x96 BPi M2U logo bouncing on black after configured timeout (default 180s)."
 echo "Animation cadence: approximately 2.5 FPS; normal display is restored when playback resumes."

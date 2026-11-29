@@ -9,7 +9,7 @@ done
 if command -v shellcheck >/dev/null; then
     shellcheck bin/streamer-audio-default.sh tests/*.sh || fail=1
 fi
-for f in bin/streamer-config bin/streamer-soloist-event bin/streamer-ir; do
+for f in bin/streamer-config bin/streamer-source-event bin/streamer-ir; do
     python3 -B -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$f" || { echo "syntax error: $f"; fail=1; }
 done
 bash tests/test_audio_default.sh || fail=1

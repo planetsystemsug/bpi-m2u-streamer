@@ -7,7 +7,7 @@
 #             (AUDIO_RATE) in the best format the card offers (S32_LE first).
 #  exclusive  bit-perfect: no dmix, MPD and PulseAudio open the card's hw
 #             device directly and follow the rate of each track. Only one
-#             player can hold the card; streamer-soloist-event hands it over.
+#             player can hold the card; streamer-source-event hands it over.
 # Rate and format are clamped to what the card can do, read at runtime
 # (/proc/asound/cardN/stream0 for USB, aplay --dump-hw-params otherwise), so
 # the setup is DAC-neutral.
@@ -430,10 +430,10 @@ if [ "$hw2" = "$hw" ] && [ "$marker" != "$want_marker" ]; then
     # still holding the old dmix or the hw device would block the new setup
     # (in exclusive mode the card can only be opened once).
     running=()
-    for u in streamer-pulseaudio mpd soloist; do
+    for u in streamer-pulseaudio mpd soloist squeezelite; do
         systemctl -q is-active "$u" 2>/dev/null && running+=("$u")
     done
-    systemctl stop mpd soloist streamer-pulseaudio 2>/dev/null || true
+    systemctl stop mpd soloist squeezelite streamer-pulseaudio 2>/dev/null || true
     if [ ${#running[@]} -gt 0 ]; then systemctl start "${running[@]}" 2>/dev/null || true; fi
     # The "EQ Preamp" softvol control is per card and starts at 0 dB: set it again.
     systemctl start --no-block streamer-eq-restore.service 2>/dev/null || true

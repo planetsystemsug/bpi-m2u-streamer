@@ -5,8 +5,9 @@ Reads scancodes from the SoC's IR receiver (input device "sunxi-ir"), maps
 them to actions through /etc/streamer-ir.json and applies them to whichever
 player is active, the same way the display's touch button does:
 
-  * Spotify (Soloist) if its session is playing or paused (state file written
-    by streamer-soloist-event),
+  * Spotify (Soloist) or LMS (squeezelite) if its session is playing or
+    paused (state files written by streamer-source-event; play beats pause,
+    then the most recently updated file wins),
   * otherwise MPD.
 
 Learn mode is always on: a scancode that is not in the map is logged to the
@@ -27,9 +28,13 @@ play_pause/next = OK, prev = back, source/menu = close; volume and mute still wo
 Every scancode seen is also kept in /run/streamer-ir-seen.json, so the setup web
 UI can offer new remotes' keys for mapping.
 Volume and mute change MPD's software volume (Spotify's volume is not exposed
-here). next_artist / prev_artist jump within MPD's queue to the first track of
-the next / previous artist (next / prev on Spotify). source switches between
-MPD and Spotify.
+here); while LMS is active they go to the LMS player volume instead (LMS
+JSON-RPC "mixer volume"/"mixer muting"; squeezelite applies it in software).
+next_artist / prev_artist jump within MPD's queue to the first track of the
+next / previous artist (next / prev on Spotify and LMS). source cycles
+MPD -> Spotify -> LMS -> MPD, skipping a source that cannot start.
+LMS commands go to the server and player ID that streamer-source-event wrote
+into lms.json.
 """
 import glob
 import json
@@ -41,6 +46,7 @@ import time
 
 CONFIG = os.environ.get('STREAMER_IR_CONFIG', '/etc/streamer-ir.json')
 SPOTIFY_STATE = '/var/lib/music-display/spotify.json'
+LMS_STATE = os.environ.get('STREAMER_IR_LMS_STATE', '/var/lib/music-display/lms.json')
 SOLOIST = '/usr/local/bin/soloist'
 SOLOIST_DATA_DIR = '/var/lib/soloist'
 STATE_MAX_AGE = 90.0       # the watcher refreshes the file every 30 s while a session is active
@@ -120,14 +126,73 @@ def note_seen(scan, action):
         pass
 
 
-def spotify_active():
+def read_state(path):
+    """A fresh state file of streamer-source-event, or None."""
     try:
-        if time.time() - os.path.getmtime(SPOTIFY_STATE) > STATE_MAX_AGE:
-            return False
-        with open(SPOTIFY_STATE) as f:
-            return json.load(f).get('state') in ('play', 'pause')
+        if time.time() - os.path.getmtime(path) > STATE_MAX_AGE:
+            return None
+        with open(path) as f:
+            return json.load(f)
     except Exception:
-        return False
+        return None
+
+
+def active_source(spotify_path=None, lms_path=None):
+    """'spotify', 'lms' or 'mpd': a playing/paused session in a state file wins over MPD."""
+    best, best_key = 'mpd', None
+    for name, path in (('spotify', spotify_path or SPOTIFY_STATE), ('lms', lms_path or LMS_STATE)):
+        st = read_state(path)
+        if not st or st.get('state') not in ('play', 'pause'):
+            continue
+        key = (st.get('state') == 'play', float(st.get('updated') or 0))
+        if best_key is None or key > best_key:
+            best, best_key = name, key
+    return best
+
+
+def spotify_active():
+    return active_source() == 'spotify'
+
+
+def lms_rpc(command, state=None):
+    """Send one JSON-RPC command to the LMS player. Returns the result dict or None."""
+    import urllib.request
+    st = state or read_state(LMS_STATE) or {}
+    server, player = st.get('server'), st.get('player_id')
+    if not server or not player:
+        log('lms: no server/player known (is streamer-source-event running?)')
+        return None
+    host, _, port = str(server).rpartition(':')
+    host = f'[{host}]' if ':' in host else host
+    body = json.dumps({'id': 1, 'method': 'slim.request', 'params': [player, command]}).encode()
+    try:
+        req = urllib.request.Request(f'http://{host}:{port}/jsonrpc.js', data=body,
+                                     headers={'Content-Type': 'application/json'})
+        with urllib.request.urlopen(req, timeout=4) as r:
+            return json.loads(r.read(65536)).get('result') or {}
+    except Exception as exc:
+        log(f'lms {command}: {exc}')
+        return None
+
+
+LMS_COMMANDS = {
+    'play': ['play'], 'pause': ['pause', '1'], 'stop': ['stop'],
+    'next': ['playlist', 'index', '+1'], 'prev': ['playlist', 'index', '-1'],
+    'mute': ['mixer', 'muting', 'toggle'],
+}
+
+
+def lms_command(action, step=5, state=None):
+    """The LMS JSON-RPC command for an IR action (None = not an LMS action)."""
+    if action == 'play_pause':
+        st = state or read_state(LMS_STATE) or {}
+        return ['pause', '1'] if st.get('state') == 'play' else (
+            ['pause', '0'] if st.get('state') == 'pause' else ['play'])
+    if action in ('vol_up', 'vol_down'):
+        return ['mixer', 'volume', f'{"+" if action == "vol_up" else "-"}{step}']
+    if action in ('next_artist', 'prev_artist'):
+        action = action.split('_')[0]
+    return LMS_COMMANDS.get(action)
 
 
 def run(args):
@@ -211,18 +276,47 @@ def jump_artist(forward):
         run(['mpc', '-q', 'play', str(j + 1)])
 
 
-def switch_source(spotify):
-    ctl = [SOLOIST, 'ctl', '-D', SOLOIST_DATA_DIR]
-    if spotify:
-        run(ctl + ['pause'])
-        run(['mpc', '-q', 'play'])
-    else:
-        # Only give up MPD if Spotify really starts (not logged in -> rc != 0).
-        r = run(ctl + ['play'])
-        if r and r.returncode == 0:
-            run(['mpc', '-q', 'pause'])
-        else:
-            log('source: Spotify not available, staying on MPD')
+SOURCE_CYCLE = ['mpd', 'spotify', 'lms']
+
+
+def start_source(name):
+    """Try to start a source; True if it (probably) started."""
+    if name == 'mpd':
+        r = run(['mpc', '-q', 'play'])
+        return bool(r and r.returncode == 0)
+    if name == 'spotify':
+        # Not logged in / no session -> rc != 0.
+        r = run([SOLOIST, 'ctl', '-D', SOLOIST_DATA_DIR, 'play'])
+        return bool(r and r.returncode == 0)
+    if name == 'lms':
+        st = read_state(LMS_STATE) or {}
+        if not st.get('connected') or not st.get('tracks'):
+            return False                     # player offline or nothing in its playlist
+        return lms_rpc(['play'], st) is not None
+    return False
+
+
+def pause_source(name):
+    if name == 'mpd':
+        run(['mpc', '-q', 'pause'])
+    elif name == 'spotify':
+        run([SOLOIST, 'ctl', '-D', SOLOIST_DATA_DIR, 'pause'])
+    elif name == 'lms':
+        lms_rpc(['pause', '1'])
+
+
+def switch_source(current):
+    """Start the next source in MPD -> Spotify -> LMS; pause the current one once it did."""
+    i = SOURCE_CYCLE.index(current) if current in SOURCE_CYCLE else 0
+    for step in range(1, len(SOURCE_CYCLE)):
+        nxt = SOURCE_CYCLE[(i + step) % len(SOURCE_CYCLE)]
+        if start_source(nxt):
+            pause_source(current)
+            log(f'source: {current} -> {nxt}')
+            return nxt
+        log(f'source: {nxt} not available')
+    log(f'source: nothing else available, staying on {current}')
+    return current
 
 
 def do_action(action, cfg):
@@ -234,9 +328,20 @@ def do_action(action, cfg):
         log('action menu -> open')
         menu_send('open')
         return
-    spotify = spotify_active()
-    target = 'spotify' if spotify else 'mpd'
+    target = active_source()
+    spotify = target == 'spotify'
     log(f'action {action} -> {target}')
+
+    if action == 'source':
+        switch_source(target)
+        return
+    if target == 'lms':
+        cmd = lms_command(action, cfg['volume_step'])
+        if cmd is None:
+            log(f'unknown action {action!r}')
+        else:
+            lms_rpc(cmd)
+        return
 
     if action in ('vol_up', 'vol_down'):
         step = cfg['volume_step']
@@ -245,9 +350,6 @@ def do_action(action, cfg):
 
     if action == 'mute':
         mute_toggle()
-        return
-    if action == 'source':
-        switch_source(spotify)
         return
     if action in ('next_artist', 'prev_artist') and not spotify:
         jump_artist(action == 'next_artist')

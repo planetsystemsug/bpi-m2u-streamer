@@ -1,0 +1,49 @@
+# Squeezelite (Lyrion Music Server player) settings for the Streamer box.
+# Installed as /etc/default/squeezelite. The setup web UI (tab "LMS") rewrites
+# this file; edit by hand only while the service is stopped, then
+# `systemctl restart squeezelite`.
+#
+# The Debian unit is used with the drop-in
+# /etc/systemd/system/squeezelite.service.d/10-streamer.conf, which starts
+# /usr/local/bin/streamer-squeezelite; that wrapper turns these values into
+# the squeezelite command line (so "-s" is only passed when a server is set).
+# streamer-source-event and streamer-config read the same file.
+#
+# Squeezelite is disabled by default: `systemctl enable --now squeezelite`
+# (or the switch in the web UI) turns it on.
+
+# Player name shown in LMS. Same as the Spotify (Soloist) device by default.
+SL_NAME="ClairesStreamer"
+
+# ALSA output in shared mode. streamer_out is the equalizer chain in front of the
+# shared dmix "dmixer" that MPD and Soloist also use. In bit-perfect mode
+# (AUDIO_MODE=exclusive in /etc/default/streamer-audio) streamer-squeezelite
+# uses the DAC itself (streamer_hw) and releases it after 1 s idle instead.
+SL_SOUNDCARD="streamer_out"
+
+# Player ID in LMS (a MAC address). Generated once by streamer-config and kept;
+# changing it makes LMS see a new player. Empty = derived from /etc/machine-id.
+SL_MAC=""
+
+# LMS host name or address. Empty = autodiscovery on the LAN (UDP port 3483).
+# Never commit a real address here: this template stays empty.
+SB_SERVER_IP=""
+
+# LMS web / JSON-RPC port (used for metadata and control, not by squeezelite).
+LMS_HTTP_PORT="9000"
+
+# Close the ALSA device after this many seconds of idle (-C).
+SL_IDLE_CLOSE="5"
+
+# Buffer sizes in KiB, "stream:output" (-b). Empty = squeezelite default.
+SL_BUFFER=""
+
+# ALSA parameters (-a), e.g. "80:4::". Empty = squeezelite default.
+SL_ALSA_PARAMS=""
+
+# Anything else for the command line (advanced).
+SB_EXTRA_ARGS=""
+
+# 1 = resume LMS after Spotify/MPD stopped, if they paused it (like MPD after
+# Spotify). Off by default: LMS is often driven from another room or app.
+LMS_AUTO_RESUME="0"
