@@ -27,6 +27,7 @@
 - [Local music](#local-music)
 - [Qobuz](#qobuz)
 - [Setup web UI and display menu](#setup-web-ui-and-display-menu)
+- [Room EQ (REW) and CamillaDSP](#room-eq-rew-and-camilladsp)
 - [Display](#display)
 - [Remote control](#remote-control-ir)
 - [Power-off](#power-off)
@@ -71,6 +72,8 @@ Two independent players share one ALSA card via `dmix`:
 - **MPD** (Debian package) serves `/mnt/music_library`, bound to `0.0.0.0:6600`, and writes to the `dmixer` PCM directly (not through PulseAudio, which Debian's ALSA config would otherwise route `default` to).
 - **Spotify Soloist** (official headless client, arm32 build from the Spotify CDN) makes the box a Spotify Connect device. It runs as user `soloist` and plays through a system-mode PulseAudio server (`streamer-pulseaudio.service`) whose single ALSA sink is the same `dmixer` PCM that MPD uses.
 
+Both players actually open `streamer_out`, which is a plain `plug` onto `dmixer` unless an EQ engine is chosen. With the CamillaDSP engine it is the loopback path described in [Room EQ (REW) and CamillaDSP](#room-eq-rew-and-camilladsp).
+
 ### Audio routing
 
 `streamer-audio-default.sh` keeps `/etc/asound.conf` pointing at the USB sound card when present and at onboard audio otherwise. It sets the card's PCM volume to `PCM_VOLUME` percent (default 60, from `/etc/default/streamer-audio`) on activation.
@@ -112,17 +115,20 @@ Soloist builds expire 90 days after their build date (exit code 10). `streamer-s
 | `bin/streamer-soloist-event`<br>`systemd/streamer-soloist-event.service` | `/usr/local/bin/`<br>`/etc/systemd/system/` | Spotify priority (pause/resume MPD) and display state file `/var/lib/music-display/spotify.json` |
 | `bin/streamer-soloist-mdns`<br>`systemd/soloist.service.d/10-mdns-lan.conf` | `/usr/local/bin/`<br>`/etc/systemd/system/soloist.service.d/` | Publishes Soloist's Spotify Connect service via avahi with the LAN addresses (Soloist itself advertises the WireGuard address, so phones could not find it for pairing); rewritten on every Soloist start |
 | `bin/streamer-soloist-update.sh`<br>`systemd/streamer-soloist-update.{service,timer}` | `/usr/local/bin/`<br>`/etc/systemd/system/` | Weekly Soloist re-download from soloist-builds.spotifycdn.com |
-| `default/streamer-audio` | `/etc/default/streamer-audio` | `PCM_VOLUME` (DAC volume applied on card activation, default 60), `AUDIO_CARD` (force one card by id; empty = USB first) |
+| `default/streamer-audio` | `/etc/default/streamer-audio` | `PCM_VOLUME` (DAC volume applied on card activation, default 60), `AUDIO_CARD` (force one card by id; empty = USB first), `EQ_BACKEND` (empty or `camilladsp`, set by the web UI) |
 | `bin/streamer-audio-default.sh` | `/usr/local/bin/` | Event-driven (`add <card>` / `remove` / `scan` all do the same): recompute the default card, update `/etc/asound.conf`, restart players once the target is openable |
 | `systemd/streamer-audio-default.service` | `/etc/systemd/system/` | Oneshot at boot, runs the script in `scan` mode after `sound.target` |
 | `udev/99-usb-audio.rules` | `/etc/udev/rules.d/` | Runs the script on sound-card add/remove events |
-| `mpd/mpd.conf` | `/etc/mpd.conf` | Music dir `/mnt/music_library`, bound to 0.0.0.0, `soxr` resampler (very high), ALSA output on `dmixer` fixed at 44100:16:2 with MPD software volume |
+| `mpd/mpd.conf` | `/etc/mpd.conf` | Music dir `/mnt/music_library`, bound to 0.0.0.0, `soxr` resampler (very high), ALSA output on `streamer_out` (= `dmixer`, or the CamillaDSP loopback) fixed at 44100:16:2 with MPD software volume |
 | `systemd/mnt-music-library.mount.d/10-rescan.conf` | `/etc/systemd/system/mnt-music-library.mount.d/` | Runs `mpc update` after every mount of the music library |
 | `systemd/mpd.service.d/10-after-audio-default.conf` | `/etc/systemd/system/mpd.service.d/` | Orders MPD after the audio-default scan |
 | `systemd/mpd.service.d/20-volume.conf` | `/etc/systemd/system/mpd.service.d/` | Sets MPD's software volume to 85% on every start (MPD only saves it on a clean shutdown, so it came back at 100% after a power-off) |
 | `overlay/bpi-m2u-ili9486.dts` | `/boot/overlay-user/` (compiled to `.dtbo`) | Device tree overlay for the ILI9486 SPI panel (spi0, rotate 90, `bgr`) and its touch controller (spidev at CS1); enabled with `user_overlays=bpi-m2u-ili9486` in `/boot/armbianEnv.txt` |
 | `bin/streamer-ir`<br>`systemd/streamer-ir.service`<br>`default/streamer-ir.json` | `/usr/local/bin/`<br>`/etc/systemd/system/`<br>`/etc/streamer-ir.json` (kept if present) | IR remote control: scancodes from the SoC's IR receiver to MPD / Spotify actions |
 | `bin/streamer-config`<br>`web/index.html`<br>`systemd/streamer-config.service` | `/usr/local/bin/`<br>`/usr/local/share/streamer-config/`<br>`/etc/systemd/system/` | Setup web server on port 80, PIN-protected, plus the offline hotspot watchdog; also the CLI behind the display menu (see [Setup web UI](#setup-web-ui-and-display-menu)) |
+| `lib/streamer_dsp.py` | `/usr/local/lib/streamer/` | Used by `streamer-config`: REW filter import, filter maths and automatic preamp, CamillaDSP config and websocket, measurement signals. Standard library only |
+| `tests/` | not deployed | Unit tests for `lib/streamer_dsp.py` with sample REW exports: `python3 -m unittest discover -s tests` |
+| `deploy/install_camilladsp.sh`<br>`systemd/camilladsp.service`<br>`modules-load.d/snd-aloop.conf`<br>`modprobe.d/snd-aloop.conf` | run on the box<br>`/etc/systemd/system/`<br>`/etc/modules-load.d/`<br>`/etc/modprobe.d/` | Optional EQ engine for room EQ: downloads the pinned CamillaDSP release (checksum-verified), loads `snd-aloop` as card `Loopback`, installs the service (see [Room EQ](#room-eq-rew-and-camilladsp)) |
 | `modules-load.d/spidev.conf` | `/etc/modules-load.d/` | Loads `spidev` at boot for the touch controller |
 | `upmpdcli/upmpdcli.conf` | `/etc/upmpdcli.conf` | UPnP/OpenHome renderer in front of MPD, Qobuz plugin enabled (FLAC 16/44.1), UPnP bound to `wlan0`; no credentials |
 | `deploy/install_upmpdcli.sh` | run on the box | Adds the upmpdcli apt repo, builds upmpdcli for armhf, installs it with the Qobuz plugin and the config |
@@ -178,6 +184,7 @@ install -m755 bin/streamer-soloist-update.sh /usr/local/bin/
 install -m755 bin/streamer-soloist-mdns /usr/local/bin/
 install -m755 bin/streamer-ir bin/streamer-config /usr/local/bin/
 install -Dm644 web/index.html /usr/local/share/streamer-config/index.html
+install -Dm644 lib/streamer_dsp.py /usr/local/lib/streamer/streamer_dsp.py
 [ -e /etc/streamer-ir.json ] || install -m644 default/streamer-ir.json /etc/streamer-ir.json
 install -Dm644 systemd/soloist.service.d/10-mdns-lan.conf \
     /etc/systemd/system/soloist.service.d/10-mdns-lan.conf
@@ -271,7 +278,8 @@ Open the printed URL that contains the box's LAN address in a browser on the sam
 |---|---|
 | Status | Interfaces and addresses, service states |
 | Network | Scan and join Wi-Fi (saved networks, forget), DHCP or fixed address for Wi-Fi and Ethernet, setup hotspot on/off |
-| Audio | Output card (automatic = USB first, or one card forced), DAC volume, left/right test sound |
+| Audio | Output card (automatic = USB first, or one card forced), DAC volume, left/right test sound, shortcut to the room measurement |
+| Room EQ | EQ engine (off / CamillaDSP), REW filter import, room EQ on/off and A/B, response plot, per-filter on/off, room measurement signals (see [Room EQ](#room-eq-rew-and-camilladsp)) |
 | Spotify | Store the Soloist API key (starts the service), rename the Connect device |
 | Display | Rotate the picture 180° (the touch panel follows), idle animation time |
 | Remote | Keys seen by the IR receiver, map them to actions (so a new remote can be set up from the browser) |
@@ -282,6 +290,42 @@ How it changes things: Wi-Fi and fixed addresses go to `/etc/netplan/50-streamer
 **Setup hotspot.** If the box has no usable address for 90 s (no Wi-Fi saved, wrong password, no cable) and `hostapd` is installed, it opens the Wi-Fi network `BPi-M2U-Setup` (WPA2, random password shown on the display) with the page at `http://192.168.4.1`; systemd-networkd's built-in DHCP server hands out addresses. The hotspot closes when Wi-Fi settings are saved; after 10 minutes without use it is dropped to retry the normal network. It can be started by hand (Network tab or display menu) and disabled with `"auto_hotspot": false` in `/etc/streamer-config.json`. Whether the Wi-Fi chip can run as an access point is not verified on this hardware.
 
 **Display menu.** Tap the left of the header (the ≡ icon) or press the remote's `menu` key (`fn` in the shipped map). With the remote, up/down (`prev_artist`/`next_artist`) move, play/pause or next confirms, prev goes back, source closes; on the touch panel tap a row (a second tap confirms) or use the BACK / ▲ / ▼ / OK buttons. The menu offers Info (address, PIN, QR code), audio output, display flip, hotspot, reboot and power off, and closes after 90 s without input. It calls the `streamer-config` CLI, so the display and the web UI share one code path.
+
+## Room EQ (REW) and CamillaDSP
+
+Room correction with filters calculated by REW on a laptop (variant 1 of `docs/plans/room-eq.md`). The box plays the measurement signal, REW measures with the UMIK-1 and calculates the filters, and the web UI imports them. This is not verified on hardware yet: build and test it on the test box, never on the production box.
+
+**Signal path with the CamillaDSP engine**
+
+```
+MPD ──────────────┐
+Soloist ─▶ Pulse ─┴─▶ streamer_out ─▶ dmix "streamer_loop" ─▶ hw:Loopback,0,0
+                                                                    │ (snd-aloop)
+           hw:Loopback,1,0 ─▶ CamillaDSP: preamp ─▶ room EQ ─▶ user EQ ─▶ plug:dmixer ─▶ DAC
+```
+
+CamillaDSP sits in front of the existing `dmixer`, so the DAC handling, card switching and the readiness check stay as they are. The loopback runs at `AUDIO_RATE` (default 44100) in S32_LE; CamillaDSP computes in 64-bit float and corrects the drift between the loopback clock and the DAC (`enable_rate_adjust`). The loopback card (`Loopback`, index 7) is never offered as an output.
+
+**Install** (once, on the box, from a checkout):
+
+```sh
+bash deploy/install_camilladsp.sh      # CamillaDSP v4.1.3 armv7 (aarch64 on an arm64 userland), snd-aloop, service
+streamer-config eq-backend camilladsp  # or the Room EQ tab: switches streamer_out, restarts the players once
+```
+
+`streamer-config eq-backend none` goes back to the plain path. `camilladsp.service` runs as user `camilladsp` (group `audio`). Before each start it writes `/var/lib/camilladsp/camilladsp.yml` from the settings with `streamer-config camilladsp-config`. The websocket listens on 127.0.0.1:1234 only.
+
+**Measure** (Room EQ tab, "Room measurement"). The box plays a log sweep (20 Hz to 20 kHz), pink noise, or a sweep WAV uploaded from REW, on the left, right or both speakers. The signal goes straight into `dmixer`, so it passes *behind* both EQs: the measurement is always of the uncorrected system, and the EQ settings are not touched. MPD and Spotify are paused, and the DAC is set to `PCM_VOLUME`, the reference level. The level is the signal's RMS in dBFS (default -15; a sweep peaks 3 dB higher). Keep the amplifier volume the same for every measurement. In REW, measure each speaker at the listening position (several positions with MMM or averaging are better). Without REW's loopback timing reference REW uses acoustic timing, which is enough for frequency response.
+
+**Calculate and import.** In REW's EQ window, use a target curve with cut-mostly filters (limit boost to about +3 dB, range about 20-300 Hz). Then use "Export filter settings as text", with Equaliser *Generic* or *Equalizer APO*. REW's CamillaDSP YAML export also works. Paste the file or pick it in the Room EQ tab. Supported filter types are PK, LS/HS (with Q, `6dB`/`12dB` slope, or plain), LSC/HSC, LP/HP/LPQ/HPQ, NO, BP and AP. `BW Oct` widths are converted to Q, decimal commas are accepted, and `None`/`OFF` slots and unsupported lines are reported, not imported.
+
+- **Per channel:** `Channel: L` / `Channel: R` lines in the file give separate left/right sets. Alternatively, import one export per speaker with "Apply to: Left/Right speaker only".
+- **Preamp:** computed automatically from the largest boost of the combined response (room EQ + user EQ, worst channel), rounded up to 0.1 dB. The file's own `Preamp:` line is shown for reference but not used.
+- **On/off and A/B:** both are applied live over the CamillaDSP websocket (`Reload`, SIGHUP as fallback), without a dropout or a player restart. The preamp includes the room filters even while room EQ is off, so A/B compares at the same level.
+- **Single filters:** can be switched off in the list. "Export" downloads the active set in Equalizer APO format.
+- **Bit-perfect mode** (hi-res plan): room EQ and the user EQ are bypassed.
+
+The room filters are stored in `/var/lib/streamer-config/room-eq.json`, the user EQ bands in `/etc/streamer-eq.json` (shared with the alsaequal engine of the equalizer plan). CLI: `streamer-config room-import <file> [auto|both|left|right]`, `streamer-config room on|off`.
 
 ## Display
 

@@ -1,0 +1,25 @@
+filters:
+  Room_1:
+    type: Biquad
+    parameters:
+      type: Peaking
+      freq: 45.0
+      gain: -6.5
+      q: 4.2
+  Room_2:
+    type: Biquad
+    parameters:
+      type: Lowshelf
+      freq: 100.0
+      gain: 2.0
+      slope: 6.0
+pipeline:
+  - type: Filter
+    channels: [0]
+    names:
+      - Room_1
+      - Room_2
+  - type: Filter
+    channels: [1]
+    names:
+      - Room_1

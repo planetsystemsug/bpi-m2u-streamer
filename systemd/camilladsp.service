@@ -1,0 +1,28 @@
+[Unit]
+Description=CamillaDSP (room EQ and parametric user EQ, eq_backend camilladsp)
+Documentation=https://github.com/HEnquist/camilladsp
+# The config is generated from the room EQ / user EQ settings; asound.conf must exist first.
+After=sound.target streamer-audio-default.service
+Wants=streamer-audio-default.service
+StartLimitIntervalSec=0
+
+[Service]
+User=camilladsp
+Group=audio
+# Writes /var/lib/camilladsp/camilladsp.yml from /var/lib/streamer-config/room-eq.json and
+# /etc/streamer-eq.json (runs as root because of the "+").
+ExecStartPre=+/usr/local/bin/streamer-config camilladsp-config
+# Websocket on localhost only; streamer-config reloads the config through it.
+ExecStart=/usr/local/bin/camilladsp -a 127.0.0.1 -p 1234 -l warn /var/lib/camilladsp/camilladsp.yml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=2
+Nice=-10
+LimitRTPRIO=50
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
