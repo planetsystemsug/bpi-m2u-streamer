@@ -15,6 +15,10 @@
   streamer-config hotspot on|off
   streamer-config pin [new]        print the setup PIN / generate a new one
   streamer-config lms-init         write a fixed player MAC into /etc/default/squeezelite (once)
+  streamer-config room-state       JSON: room EQ on/off, filters loaded, engine (display menu)
+  streamer-config room-eq on|off|toggle   room EQ (REW filters) on/off; the remote's room_eq key
+  streamer-config player-init      create /etc/default/streamer-player (once; takes the old Soloist name)
+  streamer-config player-name [new]   print / set the player name (Spotify and LMS)
   streamer-config reboot|poweroff
   streamer-config eq-backend none|camilladsp     switch the EQ engine (restarts the players)
   streamer-config camilladsp-config              write the CamillaDSP config (camilladsp.service runs it)
@@ -73,7 +77,8 @@ IR_SEEN = Path('/run/streamer-ir-seen.json')
 NETPLAN_FILE = Path(os.environ.get('STREAMER_NETPLAN_FILE', '/etc/netplan/50-streamer.yaml'))
 SOLOIST = '/usr/local/bin/soloist'
 SOLOIST_DATA = '/var/lib/soloist'
-SOLOIST_NAME_FILE = Path(os.environ.get('STREAMER_SOLOIST_ENV', '/etc/default/streamer-soloist'))
+SOLOIST_NAME_FILE = Path(os.environ.get('STREAMER_SOLOIST_ENV', '/etc/default/streamer-soloist'))   # old, read once for migration
+PLAYER_FILE = Path(os.environ.get('STREAMER_PLAYER_ENV', '/etc/default/streamer-player'))
 SQUEEZELITE_CONF = Path(os.environ.get('STREAMER_SQUEEZELITE_CONF', '/etc/default/squeezelite'))
 LMS_STATE = Path(os.environ.get('STREAMER_LMS_STATE', '/var/lib/music-display/lms.json'))
 MACHINE_ID = Path(os.environ.get('STREAMER_MACHINE_ID_FILE', '/etc/machine-id'))
@@ -104,7 +109,7 @@ MEASURE_DIR = STATE_DIR / 'measure'
 SERVICES = ['mpd', 'soloist', 'squeezelite', 'music-display', 'streamer-ir', 'streamer-pulseaudio',
             'streamer-source-event', 'avahi-daemon', 'camilladsp', 'streamer-config']
 IR_ACTIONS = ['play_pause', 'play', 'pause', 'stop', 'next', 'prev', 'next_artist', 'prev_artist',
-              'vol_up', 'vol_down', 'mute', 'source', 'menu']
+              'vol_up', 'vol_down', 'mute', 'source', 'menu', 'room_eq']
 
 state_lock = threading.RLock()
 activity = {'t': time.time()}
@@ -724,7 +729,7 @@ def audio_state():
         rate = int(d.get('AUDIO_RATE', 96000) or 96000)
     except ValueError:
         rate = 96000
-    quality = {'mode': mode, 'rate': rate, 'mixer': d.get('AUDIO_MIXER', 'software') or 'software',
+    quality = {'mode': mode, 'rate': rate, 'mixer': d.get('AUDIO_MIXER', 'hardware') or 'hardware',
                'rates': list(AUDIO_RATES), 'caps': {}, 'supported_rates': [], 'effective': None,
                'running': None}
     if cur is not None:
@@ -1465,6 +1470,26 @@ def room_enable(on):
     return 'Room EQ on.' if on else 'Room EQ off.'
 
 
+def room_short_state():
+    """Cheap summary for the display menu and the remote (no CamillaDSP calls)."""
+    r = room_load()
+    has = bool(r['left'] or r['right'])
+    return {'enabled': r['enabled'], 'has_filters': has, 'name': r['name'], 'backend': eq_backend_name(),
+            'bit_perfect': bit_perfect(), 'usable': has and eq_backend_name() == 'camilladsp' and not bit_perfect()}
+
+
+def room_toggle(arg):
+    """CLI / remote: room-eq on|off|toggle."""
+    st = room_short_state()
+    on = (not st['enabled']) if arg == 'toggle' else arg == 'on'
+    if on and not st['usable']:
+        if st['bit_perfect']:
+            raise UserError('Room EQ is off in bit-perfect mode.')
+        if st['backend'] != 'camilladsp':
+            raise UserError('Room EQ needs the CamillaDSP engine (web UI: Room EQ).')
+    return room_enable(on)
+
+
 def room_filter(side, index, on):
     if side not in ('left', 'right', 'both'):
         raise UserError('Unknown channel.')
@@ -1640,14 +1665,57 @@ def room_signal_upload(data, name):
 
 # --- Spotify -----------------------------------------------------------------
 
-def soloist_name():
-    try:
-        m = re.search(r'^SOLOIST_NAME=(\S+)', SOLOIST_NAME_FILE.read_text(), re.M)
-        if m:
-            return m.group(1).strip('"\'')
-    except OSError:
-        pass
-    return 'BPi-M2U-Streamer'
+# --- player name (shared by Soloist and squeezelite) -------------------------------
+
+PLAYER_NAME_DEFAULT = 'ClairesStreamer'
+PLAYER_NAME_RE = r'[A-Za-z0-9_-]{1,40}'
+
+
+def player_name():
+    """PLAYER_NAME from /etc/default/streamer-player; before that file exists, the
+    old Soloist-only SOLOIST_NAME (migration), else the default."""
+    for path, key in ((PLAYER_FILE, 'PLAYER_NAME'), (SOLOIST_NAME_FILE, 'SOLOIST_NAME')):
+        try:
+            m = re.search(rf'^{key}=(\S+)', path.read_text(), re.M)
+            if m and re.fullmatch(PLAYER_NAME_RE, m.group(1).strip('"\'')):
+                return m.group(1).strip('"\'')
+        except OSError:
+            pass
+    return PLAYER_NAME_DEFAULT
+
+
+def write_player_file(name):
+    tmp = PLAYER_FILE.with_name(PLAYER_FILE.name + '.tmp')
+    tmp.write_text('# Player name for Spotify Connect (Soloist) and LMS (squeezelite); written by\n'
+                   '# streamer-config (web UI: System, "Player name").\n'
+                   f'PLAYER_NAME="{name}"\n')
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, PLAYER_FILE)
+
+
+def player_init():
+    """Create /etc/default/streamer-player once (from the old SOLOIST_NAME if set)."""
+    if PLAYER_FILE.exists():
+        return f'{PLAYER_FILE} exists: {player_name()}'
+    name = player_name()
+    if DRY:
+        log(f'dry-run: {PLAYER_FILE}: PLAYER_NAME={name}')
+    else:
+        write_player_file(name)
+    return f'{PLAYER_FILE} created: {name}'
+
+
+def player_set_name(name):
+    name = str(name or '').strip()
+    if not re.fullmatch(PLAYER_NAME_RE, name):
+        raise UserError('Player name: letters, digits, - and _ only (no spaces), up to 40 characters.')
+    if DRY:
+        log(f'dry-run: {PLAYER_FILE}: PLAYER_NAME={name}')
+        return 'Name saved (dry run).'
+    write_player_file(name)
+    # Both players take the name from their command line: restart the running ones.
+    sh(['systemctl', 'try-restart', 'soloist', 'squeezelite'])
+    return f'The player is now called "{name}" in Spotify and LMS.'
 
 
 def spotify_state():
@@ -1658,7 +1726,7 @@ def spotify_state():
     except OSError:
         key_stored = False
     return {'active': active == 'active', 'enabled': enabled == 'enabled', 'key_stored': key_stored,
-            'name': soloist_name()}
+            'name': player_name()}
 
 
 def spotify_set_key(key):
@@ -1682,19 +1750,13 @@ def spotify_set_key(key):
 
 
 def spotify_set_name(name):
-    if not re.fullmatch(r'[A-Za-z0-9_-]{1,40}', name or ''):
-        raise UserError('Use letters, digits, - and _ only (no spaces), up to 40 characters.')
-    if DRY:
-        log(f'dry-run: SOLOIST_NAME={name}')
-        return 'Name saved (dry run).'
-    SOLOIST_NAME_FILE.write_text(f'SOLOIST_NAME={name}\n')
-    sh(['systemctl', 'try-restart', 'soloist'])
-    return f'The Spotify device is now called "{name}".'
+    """Old route (spotify/name): the name is shared now."""
+    return player_set_name(name)
 
 
 # --- LMS (squeezelite) ---------------------------------------------------------
 
-LMS_DEFAULTS = {'SL_NAME': 'ClairesStreamer', 'SL_SOUNDCARD': 'streamer_out', 'SL_MAC': '', 'SB_SERVER_IP': '',
+LMS_DEFAULTS = {'SL_SOUNDCARD': 'streamer_out', 'SL_MAC': '', 'SB_SERVER_IP': '',
                 'LMS_HTTP_PORT': '9000', 'SL_IDLE_CLOSE': '5', 'SL_BUFFER': '', 'SL_ALSA_PARAMS': '',
                 'SB_EXTRA_ARGS': '', 'LMS_AUTO_RESUME': '0'}
 MAC_RE = r'([0-9a-f]{2}:){5}[0-9a-f]{2}'
@@ -1774,7 +1836,7 @@ def lms_state():
     server = d['SB_SERVER_IP'] + ('' if d['LMS_HTTP_PORT'] in ('', '9000') else ':' + d['LMS_HTTP_PORT'])
     return {
         'installed': installed, 'active': active == 'active', 'enabled': enabled == 'enabled',
-        'name': d['SL_NAME'], 'server': server, 'mac': lms_mac(d),
+        'name': player_name(), 'server': server, 'mac': lms_mac(d),
         'idle_close': d['SL_IDLE_CLOSE'], 'buffer': d['SL_BUFFER'],
         'auto_resume': d['LMS_AUTO_RESUME'] in ('1', 'yes', 'true', 'on'),
         'status': {
@@ -1790,14 +1852,10 @@ def lms_state():
 
 
 def lms_set(b):
-    """Save the LMS tab. Keys (all optional): enabled, name, server, idle_close, buffer, auto_resume."""
+    """Save the LMS tab. Keys (all optional): enabled, server, idle_close, buffer, auto_resume.
+    The player name is shared with Spotify (player_set_name)."""
     d = lms_defaults()
     new = {}
-    if 'name' in b:
-        name = str(b.get('name') or '').strip()
-        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}', name):
-            raise UserError('Player name: letters, digits, space, . - and _ only, up to 40 characters.')
-        new['SL_NAME'] = name
     if 'server' in b:
         server = str(b.get('server') or '').strip()
         if server.lower() in ('', 'auto', 'automatic'):
@@ -1825,7 +1883,7 @@ def lms_set(b):
         new['LMS_AUTO_RESUME'] = '1' if b.get('auto_resume') else '0'
     if not re.fullmatch(MAC_RE, d.get('SL_MAC', '').lower()):
         new['SL_MAC'] = lms_derived_mac()
-    player_args = {'SL_NAME', 'SB_SERVER_IP', 'SL_IDLE_CLOSE', 'SL_BUFFER', 'SL_MAC'}
+    player_args = {'SB_SERVER_IP', 'SL_IDLE_CLOSE', 'SL_BUFFER', 'SL_MAC'}
     changed = {k: v for k, v in new.items() if d.get(k) != v}
     if changed:
         write_lms_defaults(changed)
@@ -1913,7 +1971,8 @@ def system_state():
         rc, out = sh(['systemctl', 'is-active', s])
         services[s] = out.strip() or 'unknown'
     rc, up = sh(['uptime', '-p'])
-    return {'hostname': os.uname().nodename, 'timezone': tz if rc == 0 else '', 'services': services,
+    return {'hostname': os.uname().nodename, 'player_name': player_name(),
+            'timezone': tz if rc == 0 else '', 'services': services,
             'uptime': up}
 
 
@@ -2225,8 +2284,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             msg = room_measure_stop()
         elif route == 'spotify/key':
             msg = spotify_set_key(b.get('key'))
-        elif route == 'spotify/name':
-            msg = spotify_set_name(b.get('name'))
+        elif route in ('player/name', 'spotify/name'):
+            msg = player_set_name(b.get('name'))
         elif route == 'lms':
             msg = lms_set(b)
         elif route == 'display':
@@ -2303,6 +2362,16 @@ def cli(argv):
             print(get_pin(new=argv[1:2] == ['new']))
         elif cmd == 'lms-init':
             print(lms_init())
+        elif cmd == 'room-state':
+            print(json.dumps(room_short_state()))
+        elif cmd == 'room-eq':
+            if argv[1] not in ('on', 'off', 'toggle'):
+                raise IndexError
+            print(room_toggle(argv[1]))
+        elif cmd == 'player-init':
+            print(player_init())
+        elif cmd == 'player-name':
+            print(player_set_name(argv[1]) if len(argv) > 1 else player_name())
         elif cmd == 'lms-state':
             print(json.dumps(lms_state()))
         elif cmd in ('reboot', 'poweroff'):

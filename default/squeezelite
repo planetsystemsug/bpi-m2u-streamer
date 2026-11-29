@@ -12,8 +12,8 @@
 # Squeezelite is disabled by default: `systemctl enable --now squeezelite`
 # (or the switch in the web UI) turns it on.
 
-# Player name shown in LMS. Same as the Spotify (Soloist) device by default.
-SL_NAME="ClairesStreamer"
+# The player name shown in LMS is PLAYER_NAME in /etc/default/streamer-player,
+# shared with the Spotify (Soloist) device (web UI: System, "Player name").
 
 # ALSA output in shared mode. streamer_out is the equalizer chain in front of the
 # shared dmix "dmixer" that MPD and Soloist also use. In bit-perfect mode

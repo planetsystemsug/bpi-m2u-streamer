@@ -67,7 +67,7 @@ PCM_CONTROL=""    # mixer control for PCM_VOLUME (and MPD's hardware mixer); emp
 AUDIO_CARD=""     # card id (from /proc/asound/cards) forced by the setup UI; empty = USB first, else onboard
 AUDIO_MODE=shared # shared | exclusive
 AUDIO_RATE=96000  # shared mode: the fixed dmix rate (clamped to the card)
-AUDIO_MIXER=software  # exclusive mode: software | hardware (DAC volume control, if it has one)
+AUDIO_MIXER=hardware  # exclusive mode: hardware (DAC volume control, if it has one; else software) | software
 EQ_BYPASS=0       # set by streamer-config (eq_bypass); 1 = EQ off
 EQ_BACKEND=alsaequal  # alsaequal | camilladsp (room EQ) | none
 # shellcheck source=/dev/null

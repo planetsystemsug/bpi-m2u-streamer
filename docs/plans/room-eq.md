@@ -126,3 +126,8 @@ dropout, DAC unplug/replug with CamillaDSP running, CPU load at 44.1/96/192 kHz,
 - ~~Measurement mic and REW?~~ Answered: UMIK-1 + REW are available.
 - Stereo pair or one speaker set-up / subwoofer? (Separate filters per channel
   are possible with CamillaDSP and are usually worth it.)
+
+## Answers from the user (2026-11-29, after the build)
+- REW filters: **per channel** (left and right exported separately).
+- Measurement signal: **both** (the box's generated sweep and REW's own uploaded sweep WAV).
+- Room EQ on/off: **web UI, display menu (Sound page) and a remote key**. The remote action is `room_eq`; the shipped 10-key remote has no free key, so it is mapped to a key in the web UI (Remote tab).

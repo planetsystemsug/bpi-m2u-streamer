@@ -471,6 +471,13 @@ class IrTest(unittest.TestCase):
         self.assertEqual(c('mute'), ['mixer', 'muting', 'toggle'])
         self.assertIsNone(c('menu'))
 
+    def test_room_eq_key_works_for_every_source(self):
+        ran = []
+        self.ir.run = lambda args: ran.append(args)
+        self.ir.active_source = lambda *a: 'lms'
+        self.ir.do_action('room_eq', {'volume_step': 5})
+        self.assertEqual(ran, [[self.ir.STREAMER_CONFIG, 'room-eq', 'toggle']])
+
 
 class ConfigTest(unittest.TestCase):
     def setUp(self):
@@ -481,7 +488,9 @@ class ConfigTest(unittest.TestCase):
         self.mid.write_text('0123456789abcdef0123456789abcdef\n')
         self.env = {**os.environ, 'STREAMER_SQUEEZELITE_CONF': str(self.conf),
                     'STREAMER_MACHINE_ID_FILE': str(self.mid), 'STREAMER_LMS_STATE': str(self.tmp / 'lms.json'),
-                    'STREAMER_CONFIG_STATE': str(self.tmp / 'state')}
+                    'STREAMER_CONFIG_STATE': str(self.tmp / 'state'),
+                    'STREAMER_PLAYER_ENV': str(self.tmp / 'streamer-player'),
+                    'STREAMER_SOLOIST_ENV': str(self.tmp / 'streamer-soloist')}
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -527,31 +536,56 @@ class ConfigTest(unittest.TestCase):
 
     def test_lms_set_writes_file(self):
         m = self.module()
-        msg = m.lms_set({'name': 'Kitchen 2', 'server': 'lms.invalid:9002', 'idle_close': '10',
+        msg = m.lms_set({'server': 'lms.invalid:9002', 'idle_close': '10',
                          'buffer': '2048:3400', 'auto_resume': True})
         self.assertIn('saved', msg)
         self.assertEqual(self.ran, [['systemctl', 'try-restart', 'squeezelite']])
         env = m.lms_defaults()
-        self.assertEqual((env['SL_NAME'], env['SB_SERVER_IP'], env['LMS_HTTP_PORT'], env['SL_IDLE_CLOSE'],
+        self.assertEqual((env['SB_SERVER_IP'], env['LMS_HTTP_PORT'], env['SL_IDLE_CLOSE'],
                           env['SL_BUFFER'], env['LMS_AUTO_RESUME']),
-                         ('Kitchen 2', 'lms.invalid', '9002', '10', '2048:3400', '1'))
+                         ('lms.invalid', '9002', '10', '2048:3400', '1'))
         self.assertRegex(env['SL_MAC'], r'^02(:[0-9a-f]{2}){5}$')
-        self.assertIn('# Player name shown in LMS', self.conf.read_text())                  # comments kept
+        self.assertIn('# The player name shown in LMS', self.conf.read_text())              # comments kept
         self.assertEqual(m.lms_state()['server'], 'lms.invalid:9002')
         m.lms_set({'server': 'auto'})
         self.assertEqual(m.lms_defaults()['SB_SERVER_IP'], '')
         w = subprocess.run(['bash', str(ROOT / 'bin' / 'streamer-squeezelite')], capture_output=True, text=True,
                            env={**self.env, 'STREAMER_SQUEEZELITE_DRYRUN': '1'})
         self.assertNotIn(' -s ', w.stdout)
-        self.assertIn('-n Kitchen\\ 2', w.stdout)
+        self.assertIn('-n ClairesStreamer', w.stdout)
         self.assertIn('-C 10', w.stdout)
 
     def test_lms_set_rejects_bad_input(self):
         m = self.module()
-        for bad in ({'name': 'a;rm -rf'}, {'name': ''}, {'server': 'http://x'}, {'server': 'x:99999'},
-                    {'idle_close': 'x'}, {'buffer': '12'}, {'name': 'x"y'}):
+        for bad in ({'server': 'http://x'}, {'server': 'x:99999'}, {'idle_close': 'x'}, {'buffer': '12'}):
             with self.assertRaises(m.UserError, msg=str(bad)):
                 m.lms_set(bad)
+
+    def test_player_name_shared_by_soloist_and_squeezelite(self):
+        m = self.module()
+        player = self.tmp / 'streamer-player'
+        # Before the shared file exists, the old Soloist name is taken over once.
+        (self.tmp / 'streamer-soloist').write_text('SOLOIST_NAME=OldName\n')
+        self.assertEqual(m.player_name(), 'OldName')
+        self.assertIn('created: OldName', m.player_init())
+        self.assertIn('PLAYER_NAME="OldName"', player.read_text())
+        msg = m.player_set_name('Kitchen_2')
+        self.assertIn('Kitchen_2', msg)
+        self.assertEqual(self.ran, [['systemctl', 'try-restart', 'soloist', 'squeezelite']])
+        self.assertEqual((m.player_name(), m.spotify_state()['name'], m.lms_state()['name']), ('Kitchen_2',) * 3)
+        for bad in ('a;rm -rf', '', 'x"y', 'with space', 'x' * 41):
+            with self.assertRaises(m.UserError, msg=bad):
+                m.player_set_name(bad)
+        w = subprocess.run(['bash', str(ROOT / 'bin' / 'streamer-squeezelite')], capture_output=True, text=True,
+                           env={**self.env, 'STREAMER_SQUEEZELITE_DRYRUN': '1'})
+        self.assertIn('-n Kitchen_2', w.stdout)
+        os.environ['STREAMER_PLAYER_ENV'] = str(player)
+        self.addCleanup(os.environ.pop, 'STREAMER_PLAYER_ENV', None)
+        ev = load_module('sev_name', ROOT / 'bin' / 'streamer-source-event')
+        self.assertEqual(ev.lms_config(str(self.conf))['name'], 'Kitchen_2')
+        unit = (ROOT / 'systemd' / 'soloist.service').read_text()
+        self.assertIn('EnvironmentFile=-/etc/default/streamer-player', unit)
+        self.assertIn('-n ${PLAYER_NAME}', unit)
 
     def test_status_from_state_file(self):
         (self.tmp / 'lms.json').write_text(json.dumps({'updated': time.time(), 'state': 'play', 'title': 'T',

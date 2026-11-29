@@ -141,3 +141,8 @@ old unit name as an alias/transition):
   The box only runs squeezelite; LMS on the box is out of scope.
 - Player name: same as Soloist (`ClairesStreamer`) or a separate name?
 - Should LMS also get auto-resume after Spotify?
+
+## Answers from the user (2026-11-29, after the build)
+- Player name: **one shared name** for Spotify and LMS, configurable in the web UI. Implemented as `PLAYER_NAME` in `/etc/default/streamer-player` (default `ClairesStreamer`), read by `soloist.service` and `streamer-squeezelite`; web UI: System, Player name. `SL_NAME` is gone.
+- LMS auto-resume: **off** (default kept, checkbox under Advanced).
+- "Last one started wins" also when LMS is started from another room: **yes**.

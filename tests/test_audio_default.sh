@@ -77,7 +77,7 @@ out="$(run render 1)"
 has "exclusive: mpd hw device" 'device          "streamer_hw"' "$out"
 has "exclusive: mpd native rate" 'format          "*:32:2"' "$out"
 has "exclusive: auto_format" 'auto_format     "yes"' "$out"
-has "exclusive: software mixer" 'mixer_type      "software"' "$out"
+has "exclusive: hardware mixer (DAC control)" 'mixer_type      "hardware"' "$out"
 has "exclusive: pulse avoid-resampling" "avoid-resampling = yes" "$out"
 has "exclusive: pulse 44.1" "default-sample-rate = 44100" "$out"
 has "exclusive: pulse hw sink" "device=streamer_hw sink_name=soloist-sink" "$out"
@@ -85,6 +85,9 @@ has "exclusive: pulse suspends" "module-suspend-on-idle timeout=1" "$out"
 has "exclusive: default->hw" 'slave.pcm "streamer_hw"' "$out"
 has "exclusive: marker" "MODE=exclusive
 RATE=native" "$out"
+defaults AUDIO_MODE=exclusive
+out="$(run render 1)"
+has "exclusive: hardware mixer by default" 'mixer_type      "hardware"' "$out"
 defaults AUDIO_MODE=exclusive AUDIO_MIXER=hardware
 out="$(run render 1)"
 has "exclusive: hardware mixer" 'mixer_control   "SMSL USB Audio"' "$out"

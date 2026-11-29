@@ -982,6 +982,10 @@ class Menu:
                  lambda n=p['name']: self.set_eq_preset(n)) for p in eq['presets']]
         rows.append(('EQ on (leave bypass)' if eq['bypass'] else 'Bypass EQ',
                      lambda on=not eq['bypass']: self.set_eq_bypass(on)))
+        room = streamer_json('room-state') or {}
+        if room.get('usable'):
+            rows.append(('Room EQ off' if room.get('enabled') else 'Room EQ on',
+                         lambda on=not room.get('enabled'): self.set_room_eq(on)))
         cur = next((i for i, p in enumerate(eq['presets']) if p['name'] == eq.get('preset')), 0)
         return {'title': 'Sound' + (' (bypassed)' if eq['bypass'] else ''), 'index': cur, 'rows': rows}
 
@@ -1035,6 +1039,12 @@ class Menu:
     def set_eq_preset(self, name):
         self.say('EQ: ' + name)
         self.run_bg([STREAMER_CONFIG, 'eq-preset', name])
+        self.stack = self.stack[:1]
+        self.dirty = True
+
+    def set_room_eq(self, on):
+        self.say('Room EQ on' if on else 'Room EQ off')
+        self.run_bg([STREAMER_CONFIG, 'room-eq', 'on' if on else 'off'])
         self.stack = self.stack[:1]
         self.dirty = True
 

@@ -61,6 +61,7 @@ FIXTURES = os.environ.get('STREAMER_SOURCE_FIXTURES', '')
 DISPLAY_DIR = os.environ.get('STREAMER_SOURCE_DISPLAY_DIR', '/var/lib/music-display')
 FLAG_DIR = os.environ.get('STREAMER_SOURCE_FLAG_DIR', '/var/lib/streamer')
 SQUEEZELITE_CONF = os.environ.get('STREAMER_SQUEEZELITE_CONF', '/etc/default/squeezelite')
+PLAYER_ENV = os.environ.get('STREAMER_PLAYER_ENV', '/etc/default/streamer-player')
 MACHINE_ID = os.environ.get('STREAMER_MACHINE_ID_FILE', '/etc/machine-id')
 # What a pre-empted source gets: "pause" (default) or "stop" (bit-perfect mode
 # needs the device released, see docs/plans/hires-audio.md).
@@ -505,7 +506,7 @@ def lms_config(path=SQUEEZELITE_CONF):
     host, port = env.get('SB_SERVER_IP', ''), env.get('LMS_HTTP_PORT', '') or '9000'
     if ':' in host and host.count(':') == 1:      # "host:port" from hand edits: the port is slimproto's
         host = host.split(':')[0]
-    return {'name': env.get('SL_NAME') or 'ClairesStreamer',
+    return {'name': read_env_file(PLAYER_ENV).get('PLAYER_NAME') or 'ClairesStreamer',
             'mac': mac.lower() if MAC_RE.match(mac) else derived_mac(),
             'server': host, 'http_port': int(port) if port.isdigit() else 9000,
             'auto_resume': env.get('LMS_AUTO_RESUME', '0') in ('1', 'yes', 'true', 'on')}

@@ -129,6 +129,25 @@ class EqTest(unittest.TestCase):
         self.assertEqual(m.eq_state()['backend'], 'camilladsp')
         self.assertEqual(sorted(m.eq_state()['backends']), ['alsaequal', 'camilladsp', 'none'])
 
+    def test_room_eq_toggle_for_display_and_remote(self):
+        m = load(self.tmp)                                     # alsaequal engine: room EQ unusable
+        self.assertFalse(m.room_short_state()['usable'])
+        with self.assertRaises(m.UserError):
+            m.room_toggle('on')
+        m = load(self.tmp, 'EQ_BACKEND=camilladsp\n')
+        m.room_import((ROOT / 'tests' / 'data' / 'rew_eapo.txt').read_text())
+        st = m.room_short_state()
+        self.assertTrue(st['usable'] and st['has_filters'])
+        enabled = st['enabled']
+        m.room_toggle('toggle')
+        self.assertEqual(m.room_short_state()['enabled'], not enabled)
+        m.room_toggle('off')
+        self.assertFalse(m.room_short_state()['enabled'])
+        self.assertIn('room_eq', m.IR_ACTIONS)
+        m = load(self.tmp, 'EQ_BACKEND=camilladsp\nAUDIO_MODE=exclusive\n')
+        with self.assertRaises(m.UserError):
+            m.room_toggle('on')
+
     def test_engine_off_blocks_changes(self):
         m = load(self.tmp, 'EQ_BACKEND=none\n')
         st = m.eq_state()

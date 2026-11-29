@@ -142,3 +142,8 @@ controls named `00. 31 Hz` ...; the real Eq10 range; the softvol step-0 behaviou
 sink on a plug/extplug chain (may need `tsched=0`); permissions of the controls file for mpd,
 pulse and squeezelite; preamp after a USB DAC replug; no dropout while moving sliders; CPU at
 44.1/96/192 kHz.
+
+## Answers from the user (2026-11-29, after the build)
+- The **10-band graphic EQ is enough** (alsaequal stays the default engine; CamillaDSP is used for room EQ).
+- Presets Flat / Bass+ / Loudness / Voice **stay as they are**; tune by ear on the test box later.
+- A short player restart when switching bypass is **acceptable**.

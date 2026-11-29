@@ -150,3 +150,8 @@ Checks for the test box:
 - Exclusive hand-over in every direction: MPD -> Spotify, Spotify -> MPD (app and remote `source` key), Spotify pause -> MPD, Spotify session end -> MPD resumes at the saved position. Check that PulseAudio really reopens the card after `pactl suspend-sink soloist-sink 0` and that MPD closes the card on `stop`.
 - Mode/rate switch from the web UI while playing; card hotplug in both modes.
 - Bit-perfect proof: play a test file at 100 % volume (or with `AUDIO_MIXER=hardware`) and compare with a DAC that reports its input format, or loop back over S/PDIF.
+
+## Answers from the user (2026-11-29, after the build)
+- Default rate: **96 kHz** (192 stays an option).
+- Bit-perfect volume: **the DAC's own volume control** (`AUDIO_MIXER=hardware` is now the default; a DAC without one falls back to MPD's software volume).
+- A gap of about a second at each hand-over in bit-perfect mode is **acceptable**.

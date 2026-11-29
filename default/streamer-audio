@@ -28,9 +28,10 @@ AUDIO_MODE=shared
 # 176400, 192000). Clamped to what the active card supports.
 AUDIO_RATE=96000
 
-# Exclusive mode only: "software" (MPD's volume, default) or "hardware" (the
-# DAC's own volume control, if it has one, so the data stays bit-identical).
-AUDIO_MIXER=software
+# Exclusive mode only: "hardware" (the DAC's own volume control, default, so the
+# data stays bit-identical; falls back to MPD's volume when the DAC has none) or
+# "software" (MPD's volume).
+AUDIO_MIXER=hardware
 
 # Equalizer (see the Sound tab of the setup web UI). EQ_BYPASS=1 takes the EQ
 # out of the chain (the players restart once when it changes). The setup web UI

@@ -256,9 +256,8 @@ textarea { width: 100%; min-height: 120px; padding: 10px; font: 13px/1.4 ui-mono
   </div>
   <div class="card">
     <h2>Device name</h2>
-    <input id="sp-name" maxlength="40">
-    <button class="act" id="nameSave">Rename</button>
-    <p class="muted">Letters, digits, - and _ only.</p>
+    <p class="muted">The box shows up as <b id="sp-name"></b>. The name is shared with the LMS player:
+      change it under System, Player name.</p>
   </div>
 </section>
 
@@ -267,7 +266,7 @@ textarea { width: 100%; min-height: 120px; padding: 10px; font: 13px/1.4 ui-mono
     <h2>Lyrion Music Server (LMS)</h2>
     <div id="lms-status"></div>
     <label><input type="checkbox" id="l-on"> Squeezelite player on</label>
-    <label>Player name in LMS</label><input id="l-name" maxlength="40">
+    <p class="muted">Player name in LMS: <b id="l-name"></b> (System, Player name).</p>
     <label>Server (empty = find it automatically; host or host:web-port)</label>
     <input id="l-server" placeholder="automatic" autocomplete="off" autocapitalize="none">
     <details style="margin-top:10px">
@@ -305,6 +304,12 @@ textarea { width: 100%; min-height: 120px; padding: 10px; font: 13px/1.4 ui-mono
 </section>
 
 <section id="t-system">
+  <div class="card">
+    <h2>Player name</h2>
+    <input id="s-player" maxlength="40"><button class="act" id="playerSave">Rename</button>
+    <p class="muted">How the box shows up in Spotify Connect and in LMS. Letters, digits, - and _ only.
+      Both players restart briefly.</p>
+  </div>
   <div class="card">
     <h2>Host name</h2>
     <input id="s-host"><button class="act" id="hostSave">Save</button>
@@ -452,7 +457,7 @@ function render() {
   const sp = S.spotify, st = $('sp-status'); st.textContent = '';
   st.append(row('Service', pill(sp.active ? 'running' : (sp.enabled ? 'stopped' : 'not set up'), sp.active ? 'ok' : 'bad')),
             row('API key', pill(sp.key_stored ? 'stored' : 'missing', sp.key_stored ? 'ok' : 'bad')));
-  $('sp-name').value = sp.name;
+  $('sp-name').textContent = sp.name;
   // lms
   const lm = S.lms, ls = $('lms-status'); ls.textContent = '';
   const lst = lm.status || {};
@@ -465,7 +470,7 @@ function render() {
                                el('span', {}, [lst.artist, lst.title].filter(Boolean).join(' – '))));
   if (lst.error) ls.append(row('Last error', el('span', {class: 'muted'}, lst.error)));
   $('l-on').checked = lm.enabled || lm.active; $('l-on').disabled = !lm.installed;
-  $('l-name').value = lm.name; $('l-server').value = lm.server;
+  $('l-name').textContent = lm.name; $('l-server').value = lm.server;
   $('l-idle').value = lm.idle_close; $('l-buf').value = lm.buffer; $('l-resume').checked = lm.auto_resume;
   // display
   $('d-flip').checked = S.display.flip; $('d-idle').value = S.display.idle_clear_seconds;
@@ -485,7 +490,7 @@ function render() {
   }
   if (!codes.length) irk.append(el('p', {class: 'muted'}, 'Nothing yet. Press keys on the remote and refresh.'));
   // system
-  $('s-host').value = S.system.hostname; $('s-tz').value = S.system.timezone;
+  $('s-player').value = S.system.player_name; $('s-host').value = S.system.hostname; $('s-tz').value = S.system.timezone;
   const ss = $('s-svc'); if (!ss.options.length) for (const k of Object.keys(S.system.services)) if (k !== 'streamer-config') ss.append(el('option', {}, k));
 }
 
@@ -606,9 +611,9 @@ $('qualitySave').onclick = () => {
   post('audio/quality', body);
 };
 $('keySave').onclick = async () => { const j = await post('spotify/key', {key: $('sp-key').value}); if (j) $('sp-key').value = ''; };
-$('nameSave').onclick = () => post('spotify/name', {name: $('sp-name').value});
+$('playerSave').onclick = () => post('player/name', {name: $('s-player').value});
 $('lmsSave').onclick = () => post('lms', {enabled: S.lms.installed ? $('l-on').checked : undefined,
-  name: $('l-name').value, server: $('l-server').value, idle_close: $('l-idle').value,
+  server: $('l-server').value, idle_close: $('l-idle').value,
   buffer: $('l-buf').value, auto_resume: $('l-resume').checked});
 $('dispSave').onclick = () => post('display', {flip: $('d-flip').checked, idle_clear_seconds: $('d-idle').value});
 $('irSave').onclick = () => {

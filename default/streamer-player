@@ -1,0 +1,7 @@
+# Player name of the Streamer box, installed as /etc/default/streamer-player.
+# One name for every player service: Spotify Connect (soloist.service) and the
+# LMS player (squeezelite, via streamer-squeezelite) both read PLAYER_NAME from
+# here. The setup web UI (tab System, "Player name") rewrites this file and
+# restarts both services.
+# Letters, digits, - and _ only (no spaces: Soloist takes it on its command line).
+PLAYER_NAME="ClairesStreamer"
