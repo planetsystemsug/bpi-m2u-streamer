@@ -1,0 +1,58 @@
+#!/bin/bash
+# Checks the asound.conf that streamer-audio-default.sh writes, without touching
+# the system: the conf_for line and the "eq chain" block are extracted from the
+# script, run with fake plugin paths, and the result is parsed by alsa-lib
+# (aplay -L with HOME pointing at a temporary .asoundrc).
+# Run: bash tests/test_audio_conf.sh
+# shellcheck disable=SC2015,SC2034,SC2086,SC2317  # test idioms: A && ok || bad, vars used by sourced code
+set -euo pipefail
+here="$(cd "$(dirname "$0")/.." && pwd)"
+script="$here/bin/streamer-audio-default.sh"
+tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+fail=0
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1"; fail=1; }
+
+{
+    grep '^conf_for()' "$script"
+    sed -n '/^# --- eq chain begin/,/^# --- eq chain end/p' "$script" | grep -v '^\[ -r /etc/default/streamer-audio \]'
+} > "$tmp/lib.sh"
+grep -q '^asound_conf_for()' "$tmp/lib.sh" || { echo "FAIL eq chain block not found"; exit 1; }
+
+gen() {   # gen <EQ_BYPASS> <BIT_PERFECT> <plugins present: 1|0>
+    (
+        # shellcheck disable=SC1091
+        . "$tmp/lib.sh"
+        EQ_BYPASS=$1; BIT_PERFECT=$2
+        if [ "$3" = 1 ]; then eq_plugins_present() { true; }; else eq_plugins_present() { false; }; fi
+        asound_conf_for 1
+    )
+}
+parse() {  # alsa-lib must accept the file and list the PCMs
+    mkdir -p "$tmp/home"; cp "$1" "$tmp/home/.asoundrc"
+    HOME="$tmp/home" aplay -L 2>"$tmp/err" >"$tmp/list" && [ ! -s "$tmp/err" ]   # alsa-lib only warns on stderr
+}
+
+gen 0 0 1 > "$tmp/on.conf"
+parse "$tmp/on.conf" && ok "EQ on: alsa-lib parses it" || { bad "EQ on: parse"; cat "$tmp/err"; }
+for p in streamer_out streamer_preamp streamer_eq dmixer; do
+    grep -qx "$p" "$tmp/list" && ok "EQ on: pcm $p listed" || bad "EQ on: pcm $p missing"
+done
+grep -A4 '^pcm.streamer_out' "$tmp/on.conf" | grep -q 'pcm "streamer_preamp"' && ok "EQ on: streamer_out -> preamp" || bad "EQ on: streamer_out target"
+grep -q 'name "EQ Preamp"' "$tmp/on.conf" && grep -q 'card 1' "$tmp/on.conf" && ok "EQ on: preamp control on card 1" || bad "EQ on: preamp control"
+grep -q '^ctl.streamer_eq' "$tmp/on.conf" && ok "EQ on: ctl.streamer_eq" || bad "EQ on: ctl missing"
+grep -q 'controls "/var/lib/streamer-eq/alsaequal.bin"' "$tmp/on.conf" && ok "EQ on: shared controls file" || bad "EQ on: controls file"
+
+for case in "1 0 1 bypass" "0 1 1 bit-perfect" "0 0 0 no-plugins"; do
+    set -- $case
+    gen "$1" "$2" "$3" > "$tmp/off.conf"
+    parse "$tmp/off.conf" && ok "$4: parses" || { bad "$4: parse"; cat "$tmp/err"; }
+    grep -A3 '^pcm.streamer_out' "$tmp/off.conf" | grep -q 'slave.pcm "dmixer"' && ok "$4: streamer_out -> dmixer" || bad "$4: not bypassed"
+    ! grep -q '^pcm.streamer_eq\|^pcm.streamer_preamp' "$tmp/off.conf" && ok "$4: no EQ pcms" || bad "$4: EQ pcms present"
+    if [ "$3" = 1 ]; then
+        grep -q '^ctl.streamer_eq' "$tmp/off.conf" && ok "$4: ctl kept for editing" || bad "$4: ctl missing"
+    else
+        ! grep -q '^ctl.streamer_eq' "$tmp/off.conf" && ok "$4: no ctl without plugins" || bad "$4: ctl without plugins"
+    fi
+done
+exit $fail

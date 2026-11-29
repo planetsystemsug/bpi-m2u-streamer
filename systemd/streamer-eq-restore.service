@@ -1,0 +1,14 @@
+[Unit]
+Description=Restore the equalizer (bands, preamp) from /etc/streamer-eq.json
+# The asound.conf with the EQ chain must exist, and the shared controls file must
+# be created with group audio write access before any player opens the EQ.
+After=streamer-audio-default.service sound.target
+Before=mpd.service streamer-pulseaudio.service squeezelite.service
+
+[Service]
+# No RemainAfterExit: streamer-audio-default.sh starts it again after a card switch.
+Type=oneshot
+ExecStart=/usr/local/bin/streamer-config eq-restore
+
+[Install]
+WantedBy=multi-user.target

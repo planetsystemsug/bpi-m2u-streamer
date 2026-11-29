@@ -811,6 +811,7 @@ class Menu:
         return {'title': 'Menu', 'index': 0, 'rows': [
             ('Info: address and PIN', lambda: self.push(self.info_page())),
             ('Audio output', lambda: self.push(self.audio_page())),
+            ('Sound (EQ preset)', lambda: self.push(self.sound_page())),
             ('Flip display 180°', self.flip),
             ('Setup hotspot', lambda: self.push(self.hotspot_page())),
             ('Reboot', lambda: self.push(self.confirm_page('Reboot', 'reboot'))),
@@ -844,6 +845,21 @@ class Menu:
             label = ('• ' if data['choice'] == c['id'] else '') + c['name'][:30] + (' (USB)' if c['usb'] else '')
             rows.append((label, lambda cid=c['id']: self.set_audio(cid)))
         return {'title': 'Audio output', 'index': 0, 'rows': rows}
+
+    def sound_page(self):
+        eq = streamer_json('eq-state')
+        if not eq:
+            return {'title': 'Sound', 'index': 0, 'rows': [], 'lines': [('Equalizer not available', 'warn')]}
+        if eq.get('bit_perfect') or not eq.get('available'):
+            return {'title': 'Sound', 'index': 0, 'rows': [],
+                    'lines': [('EQ off' if eq.get('bit_perfect') else 'EQ not available', 'big'),
+                              ((eq.get('reason') or '')[:40], 'dim')]}
+        rows = [(('• ' if eq.get('preset') == p['name'] else '') + p['name'][:30],
+                 lambda n=p['name']: self.set_eq_preset(n)) for p in eq['presets']]
+        rows.append(('EQ on (leave bypass)' if eq['bypass'] else 'Bypass EQ',
+                     lambda on=not eq['bypass']: self.set_eq_bypass(on)))
+        cur = next((i for i, p in enumerate(eq['presets']) if p['name'] == eq.get('preset')), 0)
+        return {'title': 'Sound' + (' (bypassed)' if eq['bypass'] else ''), 'index': cur, 'rows': rows}
 
     def hotspot_page(self):
         return {'title': 'Setup hotspot', 'index': 0, 'rows': [
@@ -889,6 +905,18 @@ class Menu:
     def set_audio(self, card):
         self.say('Switching audio output...')
         self.run_bg([STREAMER_CONFIG, 'audio-set', card])
+        self.stack = self.stack[:1]
+        self.dirty = True
+
+    def set_eq_preset(self, name):
+        self.say('EQ: ' + name)
+        self.run_bg([STREAMER_CONFIG, 'eq-preset', name])
+        self.stack = self.stack[:1]
+        self.dirty = True
+
+    def set_eq_bypass(self, on):
+        self.say('EQ bypass, players restart...' if on else 'EQ on, players restart...')
+        self.run_bg([STREAMER_CONFIG, 'eq-bypass', 'on' if on else 'off'])
         self.stack = self.stack[:1]
         self.dirty = True
 
