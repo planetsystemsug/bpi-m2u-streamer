@@ -1,0 +1,6 @@
+{"id":1,"method":"slim.request","params":["02:5a:11:00:00:01",["status","-","1","tags:aAlcKdtJNx"]],
+ "result":{"player_name":"ClairesStreamer","player_connected":1,"power":1,"mode":"pause","time":120.5,
+  "rate":1,"duration":330.77,"can_seek":1,"mixer volume":50,"playlist_cur_index":"2",
+  "playlist_timestamp":1764412012.36,"playlist_tracks":11,
+  "playlist_loop":[{"playlist index":2,"id":18423,"title":"Teardrop","artist":"Massive Attack",
+   "album":"Mezzanine","coverid":"8f2e1c7a","duration":330.77,"tracknum":"3"}]}}

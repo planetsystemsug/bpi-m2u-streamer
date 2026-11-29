@@ -8,6 +8,7 @@
   streamer-config flip-toggle      flip the display by 180 degrees (restarts the display)
   streamer-config hotspot on|off
   streamer-config pin [new]        print the setup PIN / generate a new one
+  streamer-config lms-init         write a fixed player MAC into /etc/default/squeezelite (once)
   streamer-config reboot|poweroff
 
 The web UI is protected by a 6-digit PIN that is shown on the display's menu
@@ -55,14 +56,17 @@ NETPLAN_FILE = Path(os.environ.get('STREAMER_NETPLAN_FILE', '/etc/netplan/50-str
 SOLOIST = '/usr/local/bin/soloist'
 SOLOIST_DATA = '/var/lib/soloist'
 SOLOIST_NAME_FILE = Path(os.environ.get('STREAMER_SOLOIST_ENV', '/etc/default/streamer-soloist'))
+SQUEEZELITE_CONF = Path(os.environ.get('STREAMER_SQUEEZELITE_CONF', '/etc/default/squeezelite'))
+LMS_STATE = Path(os.environ.get('STREAMER_LMS_STATE', '/var/lib/music-display/lms.json'))
+MACHINE_ID = Path(os.environ.get('STREAMER_MACHINE_ID_FILE', '/etc/machine-id'))
 HOTSPOT_NET = Path('/run/systemd/network/05-streamer-hotspot.network')
 HOTSPOT_CONF = Path('/run/streamer-hostapd.conf')
 HOTSPOT_UNIT = 'streamer-hotspot'
 HOTSPOT_IP = '192.168.4.1'
 AUDIO_SCRIPT = '/usr/local/bin/streamer-audio-default.sh'
 
-SERVICES = ['mpd', 'soloist', 'music-display', 'streamer-ir', 'streamer-pulseaudio',
-            'streamer-soloist-event', 'avahi-daemon', 'streamer-config']
+SERVICES = ['mpd', 'soloist', 'squeezelite', 'music-display', 'streamer-ir', 'streamer-pulseaudio',
+            'streamer-source-event', 'avahi-daemon', 'streamer-config']
 IR_ACTIONS = ['play_pause', 'play', 'pause', 'stop', 'next', 'prev', 'next_artist', 'prev_artist',
               'vol_up', 'vol_down', 'mute', 'source', 'menu']
 
@@ -718,6 +722,167 @@ def spotify_set_name(name):
     return f'The Spotify device is now called "{name}".'
 
 
+# --- LMS (squeezelite) ---------------------------------------------------------
+
+LMS_DEFAULTS = {'SL_NAME': 'ClairesStreamer', 'SL_SOUNDCARD': 'dmixer', 'SL_MAC': '', 'SB_SERVER_IP': '',
+                'LMS_HTTP_PORT': '9000', 'SL_IDLE_CLOSE': '5', 'SL_BUFFER': '', 'SL_ALSA_PARAMS': '',
+                'SB_EXTRA_ARGS': '', 'LMS_AUTO_RESUME': '0'}
+MAC_RE = r'([0-9a-f]{2}:){5}[0-9a-f]{2}'
+
+
+def lms_defaults():
+    """Values of /etc/default/squeezelite on top of the built-in defaults."""
+    out = dict(LMS_DEFAULTS)
+    try:
+        for line in SQUEEZELITE_CONF.read_text().splitlines():
+            m = re.match(r'\s*([A-Z_][A-Z0-9_]*)=(.*)$', line)
+            if m:
+                v = m.group(2).strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in '"\'':
+                    v = v[1:-1]
+                out[m.group(1)] = v
+    except OSError:
+        pass
+    return out
+
+
+def lms_derived_mac():
+    """Same derivation as bin/streamer-squeezelite and streamer-source-event."""
+    try:
+        mid = ''.join(MACHINE_ID.read_text().split())
+    except OSError:
+        mid = ''
+    h = hashlib.sha256(('streamer-squeezelite:' + mid).encode()).hexdigest()[:10]
+    return '02:' + ':'.join(h[i:i + 2] for i in range(0, 10, 2))
+
+
+def lms_mac(d=None):
+    mac = (d or lms_defaults()).get('SL_MAC', '').lower()
+    return mac if re.fullmatch(MAC_RE, mac) else lms_derived_mac()
+
+
+def write_lms_defaults(values):
+    """Rewrite /etc/default/squeezelite: known keys in place, comments and other lines kept."""
+    try:
+        lines = SQUEEZELITE_CONF.read_text().splitlines()
+    except OSError:
+        lines = ['# Squeezelite (LMS player) settings, written by streamer-config (web UI tab "LMS").']
+    done = set()
+    for i, line in enumerate(lines):
+        m = re.match(r'\s*([A-Z_][A-Z0-9_]*)=', line)
+        if m and m.group(1) in values:
+            lines[i] = f'{m.group(1)}="{values[m.group(1)]}"'
+            done.add(m.group(1))
+    lines += [f'{k}="{v}"' for k, v in values.items() if k not in done]
+    text = '\n'.join(lines) + '\n'
+    if DRY:
+        log('dry-run: ' + str(SQUEEZELITE_CONF) + ': ' + ', '.join(f'{k}={v}' for k, v in values.items()))
+        return
+    tmp = SQUEEZELITE_CONF.with_name(SQUEEZELITE_CONF.name + '.tmp')
+    tmp.write_text(text)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, SQUEEZELITE_CONF)
+
+
+def lms_init():
+    """Store the player MAC once, so LMS keeps seeing the same player."""
+    d = lms_defaults()
+    if re.fullmatch(MAC_RE, d.get('SL_MAC', '').lower()):
+        return d['SL_MAC'].lower()
+    mac = lms_derived_mac()
+    write_lms_defaults({'SL_MAC': mac})
+    return mac
+
+
+def lms_state():
+    d = lms_defaults()
+    rc, active = sh(['systemctl', 'is-active', 'squeezelite'])
+    rc2, enabled = sh(['systemctl', 'is-enabled', 'squeezelite'])
+    installed = DRY or bool(shutil.which('squeezelite') or Path('/usr/bin/squeezelite').exists())
+    st = load_json(LMS_STATE, {})
+    fresh = bool(st) and time.time() - float(st.get('updated') or 0) < 120
+    server = d['SB_SERVER_IP'] + ('' if d['LMS_HTTP_PORT'] in ('', '9000') else ':' + d['LMS_HTTP_PORT'])
+    return {
+        'installed': installed, 'active': active == 'active', 'enabled': enabled == 'enabled',
+        'name': d['SL_NAME'], 'server': server, 'mac': lms_mac(d),
+        'idle_close': d['SL_IDLE_CLOSE'], 'buffer': d['SL_BUFFER'],
+        'auto_resume': d['LMS_AUTO_RESUME'] in ('1', 'yes', 'true', 'on'),
+        'status': {
+            'connected_server': st.get('server', '') if fresh else '',
+            'connected': bool(st.get('connected')) if fresh else False,
+            'state': st.get('state', 'stop') if fresh else 'stop',
+            'title': st.get('title', '') if fresh else '', 'artist': st.get('artist', '') if fresh else '',
+            'album': st.get('album', '') if fresh else '',
+            'error': (st.get('error', '') if fresh else
+                      ('' if active != 'active' else 'No status from streamer-source-event')),
+        },
+    }
+
+
+def lms_set(b):
+    """Save the LMS tab. Keys (all optional): enabled, name, server, idle_close, buffer, auto_resume."""
+    d = lms_defaults()
+    new = {}
+    if 'name' in b:
+        name = str(b.get('name') or '').strip()
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}', name):
+            raise UserError('Player name: letters, digits, space, . - and _ only, up to 40 characters.')
+        new['SL_NAME'] = name
+    if 'server' in b:
+        server = str(b.get('server') or '').strip()
+        if server.lower() in ('', 'auto', 'automatic'):
+            new['SB_SERVER_IP'], new['LMS_HTTP_PORT'] = '', '9000'
+        else:
+            m = re.fullmatch(r'([A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)(:(\d{1,5}))?', server)
+            if not m or (m.group(4) and not 1 <= int(m.group(4)) <= 65535):
+                raise UserError('Server: a host name or IPv4 address, optionally with the web port '
+                                '(e.g. lms.local:9000). Leave it empty for automatic.')
+            new['SB_SERVER_IP'], new['LMS_HTTP_PORT'] = m.group(1), m.group(4) or '9000'
+    if 'idle_close' in b:
+        try:
+            idle = int(b.get('idle_close'))
+        except (TypeError, ValueError):
+            raise UserError('The idle close time must be a number of seconds.')
+        if not 0 <= idle <= 3600:
+            raise UserError('The idle close time must be 0 to 3600 seconds (0 = keep the device open).')
+        new['SL_IDLE_CLOSE'] = str(idle)
+    if 'buffer' in b:
+        buf = str(b.get('buffer') or '').strip()
+        if buf and not re.fullmatch(r'\d{1,6}:\d{1,6}', buf):
+            raise UserError('Buffer sizes are "stream:output" in KiB, e.g. 2048:3400 (empty = default).')
+        new['SL_BUFFER'] = buf
+    if 'auto_resume' in b:
+        new['LMS_AUTO_RESUME'] = '1' if b.get('auto_resume') else '0'
+    if not re.fullmatch(MAC_RE, d.get('SL_MAC', '').lower()):
+        new['SL_MAC'] = lms_derived_mac()
+    player_args = {'SL_NAME', 'SB_SERVER_IP', 'SL_IDLE_CLOSE', 'SL_BUFFER', 'SL_MAC'}
+    changed = {k: v for k, v in new.items() if d.get(k) != v}
+    if changed:
+        write_lms_defaults(changed)
+    msgs = []
+    enabled = b.get('enabled')
+    if enabled is not None and not DRY and not shutil.which('squeezelite') \
+            and not Path('/usr/bin/squeezelite').exists():
+        raise UserError('squeezelite is not installed (apt-get install squeezelite).')
+    if enabled is True:
+        rc, out = sh(['systemctl', 'enable', '--now', 'squeezelite'], mutate=True)
+        if rc != 0:
+            raise UserError('squeezelite did not start: ' + out[:300])
+        if set(changed) & player_args:
+            sh(['systemctl', 'restart', 'squeezelite'], mutate=True)
+        msgs.append('Squeezelite is on.')
+    elif enabled is False:
+        rc, out = sh(['systemctl', 'disable', '--now', 'squeezelite'], mutate=True)
+        if rc != 0:
+            raise UserError(out[:300])
+        msgs.append('Squeezelite is off.')
+    elif set(changed) & player_args:
+        sh(['systemctl', 'try-restart', 'squeezelite'], mutate=True)
+    if changed:
+        msgs.append('LMS settings saved' + ('; the player restarts.' if set(changed) & player_args else '.'))
+    return ' '.join(msgs) or 'Nothing changed.'
+
+
 # --- display, IR, system ---------------------------------------------------------
 
 def display_state():
@@ -880,7 +1045,7 @@ def full_state():
         'info': info(), 'net': net_info(), 'wifi_saved': saved,
         'wifi_system': [s for s in system_ssids if s not in [x['ssid'] for x in saved]],
         'ip': d['ip'], 'hotspot_available': bool(DRY or shutil.which('hostapd')),
-        'audio': audio_state(), 'spotify': spotify_state(), 'display': display_state(),
+        'audio': audio_state(), 'spotify': spotify_state(), 'lms': lms_state(), 'display': display_state(),
         'ir': ir_state(), 'system': system_state(),
     }
 
@@ -1038,6 +1203,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             msg = spotify_set_key(b.get('key'))
         elif route == 'spotify/name':
             msg = spotify_set_name(b.get('name'))
+        elif route == 'lms':
+            msg = lms_set(b)
         elif route == 'display':
             msg = display_set(b.get('flip'), b.get('idle_clear_seconds'))
         elif route == 'ir':
@@ -1096,6 +1263,10 @@ def cli(argv):
                 hotspot_stop('requested from the CLI')
         elif cmd == 'pin':
             print(get_pin(new=argv[1:2] == ['new']))
+        elif cmd == 'lms-init':
+            print(lms_init())
+        elif cmd == 'lms-state':
+            print(json.dumps(lms_state()))
         elif cmd in ('reboot', 'poweroff'):
             print(power(cmd))
         else:

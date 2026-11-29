@@ -26,6 +26,7 @@
 - [Spotify setup](#spotify-setup-one-time-per-controlling-account)
 - [Local music](#local-music)
 - [Qobuz](#qobuz)
+- [LMS / Squeezelite](#lms--squeezelite-optional)
 - [Setup web UI and display menu](#setup-web-ui-and-display-menu)
 - [Display](#display)
 - [Remote control](#remote-control-ir)
@@ -62,8 +63,8 @@
                          │                                   ├─▶ ALSA "dmixer" (dmix, 44.1 kHz) ─▶ USB amp
  MPD client ──:6600─▶ MPD ───────────────────────────────────┘        (onboard as fallback)
                          ▲
-        streamer-soloist-event (polls Soloist every 2 s: pauses MPD while Spotify plays,
-                                writes display state) ─▶ music-display ─▶ /dev/fb0
+        streamer-source-event (polls MPD, Soloist and LMS every 2 s: last one started
+                               wins, writes display state) ─▶ music-display ─▶ /dev/fb0
 ```
 
 Two independent players share one ALSA card via `dmix`:
@@ -93,9 +94,11 @@ The USB DAC (SMSL) is a USB 1.1 full-speed, adaptive device: **16-bit, 44.1 or 4
 - Spotify (44.1 kHz) reaches the same dmix with no resampling; PulseAudio uses `soxr-vhq` should a client ever differ.
 - The DAC's hardware `PCM` control is a fixed reference level: the audio script sets it to `PCM_VOLUME` (60% by default) when a card is activated. MPD uses a *software* mixer (`mixer_type "software"`), set to 85%, which sounds equal in loudness to Spotify at 100%. MPD keeps the value in its state file, so on a fresh install run `mpc volume 85` once so that it can be set below Spotify, which plays at 100% and is otherwise quieter than normally mastered music; the attenuation costs less than one bit at 16 bit (MPD dithers). The DAC reports its PCM range as 0 to +16 dB, so high settings may clip digitally; keep it moderate and set loudness on the amplifier. Re-check this value when the DAC or amplifier changes.
 
-### Spotify vs. MPD: last one started wins
+### MPD, Spotify and LMS: last one started wins
 
-`streamer-soloist-event` polls `soloist ctl now --json` every 2 s. It pauses MPD when Spotify starts playing and resumes it when Spotify's session ends. If MPD is started while Spotify plays, it pauses Spotify instead. It also persists track metadata for the display.
+`streamer-source-event` (it replaces `streamer-soloist-event`; the old unit name stays as an alias) polls every source every 2 s: `mpc status`, `soloist ctl now --json` and, when squeezelite runs, the LMS JSON-RPC `status` of this player. When a source starts playing it pauses every other source that plays; if several start in the same tick, Spotify beats LMS beats MPD. MPD is resumed when the source that paused it ends its session (Spotify session closed, LMS stopped or offline), unless something else plays by then; a flag file `/var/lib/streamer/mpd-paused-by-<source>` remembers this. LMS gets the same auto-resume only with `LMS_AUTO_RESUME="1"` (web UI: LMS, Advanced). Spotify is never resumed automatically. The watcher also writes the display state files `spotify.json` and `lms.json`.
+
+With `STREAMER_SOURCE_PREEMPT=stop` in `/etc/default/streamer-source`, pre-empted players are stopped instead of paused (for a future bit-perfect mode that needs the device released). `STREAMER_SOURCE_DRYRUN=1 STREAMER_SOURCE_FIXTURES=<dir> streamer-source-event --once` runs one tick against fixture files and only logs commands; `python3 -m unittest discover -s tests` runs the offline tests.
 
 ### Soloist updates
 
@@ -109,7 +112,9 @@ Soloist builds expire 90 days after their build date (exit code 10). `streamer-s
 | `pulse/daemon.conf` | `/etc/pulse/daemon.conf` | 44.1 kHz default rate, `soxr-vhq` resampler for any client that is not 44.1 kHz |
 | `systemd/streamer-pulseaudio.service` | `/etc/systemd/system/` | Runs PulseAudio in system mode (root, group audio) after the audio-default scan; restarted on card switch |
 | `systemd/soloist.service` | `/etc/systemd/system/` | Runs Soloist as user `soloist`, name "BPi-M2U-Streamer", data dir `/var/lib/soloist`, 1 GB cache, initial volume 100% (brings Spotify closer to MPD in loudness), WebSocket API on 127.0.0.1:8934; clears the MPD-paused flag on start |
-| `bin/streamer-soloist-event`<br>`systemd/streamer-soloist-event.service` | `/usr/local/bin/`<br>`/etc/systemd/system/` | Spotify priority (pause/resume MPD) and display state file `/var/lib/music-display/spotify.json` |
+| `bin/streamer-source-event`<br>`systemd/streamer-source-event.service` | `/usr/local/bin/`<br>`/etc/systemd/system/` | Source arbiter for MPD, Spotify and LMS (last one started wins, MPD auto-resume) and display state files `/var/lib/music-display/spotify.json` and `lms.json`. Alias `streamer-soloist-event.service` |
+| `default/squeezelite`<br>`bin/streamer-squeezelite`<br>`systemd/squeezelite.service.d/10-streamer.conf` | `/etc/default/squeezelite`<br>`/usr/local/bin/`<br>`/etc/systemd/system/squeezelite.service.d/` | Optional LMS player: settings (written by the web UI), wrapper that builds the squeezelite command line, drop-in that makes the Debian unit use it |
+| `tests/` | not deployed | Offline tests and hand-made LMS JSON-RPC fixtures |
 | `bin/streamer-soloist-mdns`<br>`systemd/soloist.service.d/10-mdns-lan.conf` | `/usr/local/bin/`<br>`/etc/systemd/system/soloist.service.d/` | Publishes Soloist's Spotify Connect service via avahi with the LAN addresses (Soloist itself advertises the WireGuard address, so phones could not find it for pairing); rewritten on every Soloist start |
 | `bin/streamer-soloist-update.sh`<br>`systemd/streamer-soloist-update.{service,timer}` | `/usr/local/bin/`<br>`/etc/systemd/system/` | Weekly Soloist re-download from soloist-builds.spotifycdn.com |
 | `default/streamer-audio` | `/etc/default/streamer-audio` | `PCM_VOLUME` (DAC volume applied on card activation, default 60), `AUDIO_CARD` (force one card by id; empty = USB first) |
@@ -173,7 +178,7 @@ mkdir -p /var/lib/soloist /var/cache/soloist \
 
 # services, udev rule, audio script, watcher + update scripts
 install -m755 bin/streamer-audio-default.sh /usr/local/bin/
-install -m755 bin/streamer-soloist-event /usr/local/bin/
+install -m755 bin/streamer-source-event bin/streamer-squeezelite /usr/local/bin/
 install -m755 bin/streamer-soloist-update.sh /usr/local/bin/
 install -m755 bin/streamer-soloist-mdns /usr/local/bin/
 install -m755 bin/streamer-ir bin/streamer-config /usr/local/bin/
@@ -193,7 +198,7 @@ install -Dm644 systemd/mpd.service.d/10-after-audio-default.conf \
 cp udev/99-usb-audio.rules /etc/udev/rules.d/
 systemctl daemon-reload
 systemctl enable --now mpd avahi-daemon streamer-audio-default \
-    streamer-pulseaudio streamer-soloist-event streamer-soloist-update.timer streamer-ir streamer-config
+    streamer-pulseaudio streamer-source-event streamer-soloist-update.timer streamer-ir streamer-config
 
 # music dir (must be world-readable)
 mkdir -p /mnt/music_library
@@ -263,6 +268,39 @@ python3 /usr/share/upmpdcli/cdplugins/qobuz/qobuz-init-oauth.py
 
 Open the printed URL that contains the box's LAN address in a browser on the same network.
 
+## LMS / Squeezelite (optional)
+
+The box can be a player for a Lyrion Music Server (LMS, formerly Logitech Media Server) that runs elsewhere on the LAN; LMS itself is not installed on the box. `squeezelite` plays into the same `dmixer` as MPD and Soloist, so nothing in the audio chain changes, and it follows the same "last one started wins" rule. The display shows title, artist, album, progress and cover with an "LMS" badge; the touch button and the remote control LMS while it is the active source.
+
+Install (disabled until switched on in the web UI):
+
+```sh
+apt-get install -y squeezelite
+systemctl disable --now squeezelite
+install -m644 default/squeezelite /etc/default/squeezelite
+install -Dm644 systemd/squeezelite.service.d/10-streamer.conf \
+    /etc/systemd/system/squeezelite.service.d/10-streamer.conf
+install -m755 bin/streamer-squeezelite /usr/local/bin/
+streamer-config lms-init        # stores the fixed player MAC (the player ID in LMS)
+systemctl daemon-reload
+```
+
+Then open the web UI, tab LMS: switch the player on, set the name (default `ClairesStreamer`, the same as the Spotify device) and the server (empty = autodiscovery; or `host` / `host:web-port`). Settings live in `/etc/default/squeezelite` and are passed by `streamer-squeezelite` as `-o dmixer -n <name> -m <mac> -C 5` plus `-s <server>` only when one is set. `-C 5` releases the DAC after 5 s idle. The server address is kept only on the box, never in this repo.
+
+Metadata comes from the server, not from squeezelite: `streamer-source-event` asks LMS's JSON-RPC API (`http://<lms>:9000/jsonrpc.js`, `status - 1`) every 2 s, using the configured server, else the one squeezelite is connected to (`ss`, port 3483), else UDP discovery. Covers are `/music/<coverid>/cover_300x300.jpg` for the local library and the track's `artwork_url` for radio and streaming plugins (relative URLs get the server prefixed). Internet radio titles of the form "Artist - Title" are split, with the station name as album; the cover cache key includes the title so per-track artwork can follow. If LMS is unreachable, LMS counts as "not playing"; if squeezelite still holds the audio device then, this is only logged.
+
+Updating a box that has `streamer-soloist-event`:
+
+```sh
+systemctl disable --now streamer-soloist-event
+rm -f /etc/systemd/system/streamer-soloist-event.service /usr/local/bin/streamer-soloist-event
+install -m755 bin/streamer-source-event bin/streamer-squeezelite /usr/local/bin/
+cp systemd/streamer-source-event.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now streamer-source-event   # also links the old name
+```
+
+Then re-run `deploy/deploy_music_display.sh` (LMS state file, badge, touch toggle) and reinstall `bin/streamer-ir`, `bin/streamer-config`, `web/index.html` and `bin/streamer-audio-default.sh` (restarts squeezelite on a DAC change).
+
 ## Setup web UI and display menu
 
 `streamer-config` (port 80, `systemd/streamer-config.service`) is a dependency-free Python web server for everything a new or running box needs without SSH. Open the address shown on the display (Menu, Info; also as a QR code) or `http://<hostname>.local`, and log in with the 6-digit PIN from the same screen. The PIN is stored in `/var/lib/streamer-config/pin` (`streamer-config pin new` or the System tab makes a new one). It is plain HTTP for the local network: the PIN and the Spotify key are not encrypted in transit, so do not forward the port to the internet.
@@ -273,6 +311,7 @@ Open the printed URL that contains the box's LAN address in a browser on the sam
 | Network | Scan and join Wi-Fi (saved networks, forget), DHCP or fixed address for Wi-Fi and Ethernet, setup hotspot on/off |
 | Audio | Output card (automatic = USB first, or one card forced), DAC volume, left/right test sound |
 | Spotify | Store the Soloist API key (starts the service), rename the Connect device |
+| LMS | Squeezelite on/off, player name, server (automatic or host[:port]), status (server, player MAC, current track, last error); advanced: idle close time, buffer sizes, LMS auto-resume |
 | Display | Rotate the picture 180° (the touch panel follows), idle animation time |
 | Remote | Keys seen by the IR receiver, map them to actions (so a new remote can be set up from the browser) |
 | System | Host name, time zone, library rescan, Soloist update, restart a service and read its log, reboot, power off |
@@ -302,20 +341,21 @@ The panel is described by `overlay/bpi-m2u-ili9486.dts` (install steps above; th
 
 The panel shield's XPT2046/ADS7846 touch controller is used from the display app, not from the kernel's `ads7846` driver: its pen interrupt is on PI20 (header pin 11), which has no interrupt function on this SoC, and its natural chip select (SPI0 CS1 = PC24) belongs to the eMMC. Instead the overlay declares a plain `spidev` device at CS1 (`/dev/spidev0.1`, module loaded via `modules-load.d/spidev.conf`), and `music_display.py` switches PH24 (header pin 26, the shield's CE1) as chip select, polls PI20 for finger-down and reads the chip over SPI.
 
-A round play/pause button is drawn at the right, above the timeline. Tapping it pauses/resumes MPD (`pause`/`play`) or Spotify (`soloist ctl pause|play`, which needs Soloist running), depending on the active source; each tap is logged in the journal. Calibration is under `touch` in `/etc/music-display/config.json`: `swap_xy`, `invert_x`, `invert_y`, `x_min`/`x_max`/`y_min`/`y_max` (raw chip values at the screen edges; with `swap_xy` the raw y range maps to screen x), `enabled`, and `debug` (logs every tap's raw reading and mapped position, for recalibrating with a stylus on the four corners). Overlay or module changes need a reboot.
+A round play/pause button is drawn at the right, above the timeline. Tapping it pauses/resumes MPD (`pause`/`play`), Spotify (`soloist ctl pause|play`, which needs Soloist running) or LMS (JSON-RPC `pause 1|0`), depending on the active source; each tap is logged in the journal. Calibration is under `touch` in `/etc/music-display/config.json`: `swap_xy`, `invert_x`, `invert_y`, `x_min`/`x_max`/`y_min`/`y_max` (raw chip values at the screen edges; with `swap_xy` the raw y range maps to screen x), `enabled`, and `debug` (logs every tap's raw reading and mapped position, for recalibrating with a stylus on the four corners). Overlay or module changes need a reboot.
 
 ### What it shows
 
-`/opt/music-display/music_display.py` (service `music-display.service`) renders now-playing info from two sources:
+`/opt/music-display/music_display.py` (service `music-display.service`) renders now-playing info from three sources:
 
 - **MPD**: polled over its TCP protocol (127.0.0.1:6600), including embedded album art.
-- **Spotify/Soloist**: `streamer-soloist-event` writes track metadata to `/var/lib/music-display/spotify.json`, with the position interpolated and refreshed every 2 s while playing. No Spotify Web API is needed.
+- **Spotify/Soloist**: `streamer-source-event` writes track metadata to `/var/lib/music-display/spotify.json`, with the position interpolated and refreshed every 2 s while playing. No Spotify Web API is needed.
+- **LMS**: the same watcher writes `/var/lib/music-display/lms.json` (same schema, plus the server and player ID that the touch button and the remote use for JSON-RPC commands).
 
-In `auto` mode:
+In `auto` mode (state files are listed under `spotify_state` and `lms_state` in the config):
 
-1. A *playing* Spotify session wins over everything.
-2. A *paused* Spotify session stays on screen until playback is stopped.
-3. MPD is shown only while it is actually playing, or when there is no active Spotify session (then its paused or last-track snapshot is shown).
+1. A *playing* Spotify or LMS session wins over everything (if both claim to play, the more recently updated file wins).
+2. A *paused* Spotify or LMS session stays on screen until playback is stopped.
+3. MPD is shown only while it is actually playing, or when there is no active Spotify/LMS session (then its paused or last-track snapshot is shown).
 
 The watcher rewrites the state file every 30 s while a session is playing or paused, so long pauses do not age out of the display's staleness window.
 
@@ -359,7 +399,7 @@ The SoC's IR receiver (`sunxi-ir`, `/dev/lirc0`) is read by `streamer-ir`. It en
   "keys": { "0x45": "play_pause", "0x46": "next" } }
 ```
 
-Actions: `play_pause`, `play`, `pause`, `stop`, `next`, `prev`, `next_artist`, `prev_artist`, `vol_up`, `vol_down`, `mute`, `source`. They go to Spotify while a Soloist session is playing or paused (same rule as the touch button), otherwise to MPD. Volume and mute change MPD's software volume only; holding a volume key repeats. `next_artist` / `prev_artist` jump to the first track of the next / previous artist in MPD's queue (plain next / prev on Spotify); `source` switches between MPD and Spotify. A scancode that is not in the map is logged as `unmapped scancode 0x...`, so a new remote is set up by pressing each key and reading `journalctl -fu streamer-ir`. Restart the service after editing the map.
+Actions: `play_pause`, `play`, `pause`, `stop`, `next`, `prev`, `next_artist`, `prev_artist`, `vol_up`, `vol_down`, `mute`, `source`. They go to Spotify or LMS while that session is playing or paused (same rule as the display), otherwise to MPD. Volume and mute change MPD's software volume, or the LMS player volume while LMS is active (squeezelite applies it in software); holding a volume key repeats. `next_artist` / `prev_artist` jump to the first track of the next / previous artist in MPD's queue (plain next / prev on Spotify and LMS); `source` cycles MPD → Spotify → LMS, skipping a source that cannot start (LMS needs a connected player with something in its playlist). A scancode that is not in the map is logged as `unmapped scancode 0x...`, so a new remote is set up by pressing each key and reading `journalctl -fu streamer-ir`. Restart the service after editing the map.
 
 The shipped map (`default/streamer-ir.json`) is for the 10-key remote in use:
 
@@ -385,11 +425,12 @@ A clean shutdown is still available: a short press of the board's power button (
 ## Operations cheat sheet
 
 ```sh
-systemctl status mpd soloist streamer-pulseaudio streamer-soloist-event music-display
+systemctl status mpd soloist squeezelite streamer-pulseaudio streamer-source-event music-display
 journalctl -fu music-display            # display logs (idle start / resume messages)
 cat /etc/asound.conf                    # which card is the current default
 mpc status                              # MPD state
 soloist ctl now --json                  # Soloist state
+cat /var/lib/music-display/lms.json     # LMS state as seen by the watcher (server, player, track, error)
 ```
 
 ## Verified working

@@ -133,6 +133,26 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
   </div>
 </section>
 
+<section id="t-lms">
+  <div class="card">
+    <h2>Lyrion Music Server (LMS)</h2>
+    <div id="lms-status"></div>
+    <label><input type="checkbox" id="l-on"> Squeezelite player on</label>
+    <label>Player name in LMS</label><input id="l-name" maxlength="40">
+    <label>Server (empty = find it automatically; host or host:web-port)</label>
+    <input id="l-server" placeholder="automatic" autocomplete="off" autocapitalize="none">
+    <details style="margin-top:10px">
+      <summary class="muted">Advanced</summary>
+      <label>Release the DAC after idle (seconds, 0 = never)</label><input id="l-idle" type="number" min="0" max="3600">
+      <label>Buffer sizes in KiB, stream:output (empty = default)</label><input id="l-buf" placeholder="2048:3400">
+      <label><input type="checkbox" id="l-resume"> Resume LMS after Spotify or MPD stop, if they paused it</label>
+    </details>
+    <button class="act" id="lmsSave">Save</button>
+    <p class="muted">The box plays as a Squeezebox player through the same output as MPD and Spotify.
+      Last one started wins: starting LMS pauses the others and the other way round.</p>
+  </div>
+</section>
+
 <section id="t-display">
   <div class="card">
     <h2>Display</h2>
@@ -187,7 +207,7 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
 <script>
 const $ = id => document.getElementById(id);
 const TABS = [['status','Status'],['network','Network'],['audio','Audio'],['spotify','Spotify'],
-              ['display','Display'],['remote','Remote'],['system','System']];
+              ['lms','LMS'],['display','Display'],['remote','Remote'],['system','System']];
 let S = null, tab = 'status';
 
 function toast(msg, err) {
@@ -301,6 +321,20 @@ function render() {
   st.append(row('Service', pill(sp.active ? 'running' : (sp.enabled ? 'stopped' : 'not set up'), sp.active ? 'ok' : 'bad')),
             row('API key', pill(sp.key_stored ? 'stored' : 'missing', sp.key_stored ? 'ok' : 'bad')));
   $('sp-name').value = sp.name;
+  // lms
+  const lm = S.lms, ls = $('lms-status'); ls.textContent = '';
+  const lst = lm.status || {};
+  ls.append(row('Service', pill(!lm.installed ? 'not installed' : (lm.active ? 'running' : (lm.enabled ? 'stopped' : 'off')),
+                               lm.active ? 'ok' : (lm.installed ? '' : 'bad'))),
+            row('Server', lst.connected ? pill(lst.connected_server || 'connected', 'ok')
+                                        : pill(lm.active ? 'not connected' : '—', lm.active ? 'bad' : '')),
+            row('Player ID (MAC)', el('code', {}, lm.mac)));
+  if (lst.title) ls.append(row('Now ' + (lst.state === 'play' ? 'playing' : lst.state === 'pause' ? 'paused' : 'stopped'),
+                               el('span', {}, [lst.artist, lst.title].filter(Boolean).join(' – '))));
+  if (lst.error) ls.append(row('Last error', el('span', {class: 'muted'}, lst.error)));
+  $('l-on').checked = lm.enabled || lm.active; $('l-on').disabled = !lm.installed;
+  $('l-name').value = lm.name; $('l-server').value = lm.server;
+  $('l-idle').value = lm.idle_close; $('l-buf').value = lm.buffer; $('l-resume').checked = lm.auto_resume;
   // display
   $('d-flip').checked = S.display.flip; $('d-idle').value = S.display.idle_clear_seconds;
   // remote
@@ -342,6 +376,9 @@ $('audioSave').onclick = () => {
 };
 $('keySave').onclick = async () => { const j = await post('spotify/key', {key: $('sp-key').value}); if (j) $('sp-key').value = ''; };
 $('nameSave').onclick = () => post('spotify/name', {name: $('sp-name').value});
+$('lmsSave').onclick = () => post('lms', {enabled: S.lms.installed ? $('l-on').checked : undefined,
+  name: $('l-name').value, server: $('l-server').value, idle_close: $('l-idle').value,
+  buffer: $('l-buf').value, auto_resume: $('l-resume').checked});
 $('dispSave').onclick = () => post('display', {flip: $('d-flip').checked, idle_clear_seconds: $('d-idle').value});
 $('irSave').onclick = () => {
   const keys = {};

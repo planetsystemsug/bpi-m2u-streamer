@@ -1,0 +1,7 @@
+{"status":"paused","is_active":true,
+ "item":{"uri":"spotify:track:4uLU6hMCjMI75M1A2tKUQC","decorations":{"identity":{"name":"Song A"},
+  "creators":[{"entity":{"decorations":{"identity":{"name":"Artist A"}}}}],
+  "parent":{"entity":{"decorations":{"identity":{"name":"Album A"}}}},
+  "visual_identity":{"cover":[{"url":"https://i.scdn.co/image/ab67616d0000b273aaaa"}]},
+  "playback":{"duration_ms":200000}}},
+ "position":{"position_ms":5000,"timestamp_ms":0,"speed":1.0}}

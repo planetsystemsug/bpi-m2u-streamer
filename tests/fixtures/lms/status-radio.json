@@ -1,0 +1,11 @@
+{"id":1,"method":"slim.request","params":["02:5a:11:00:00:01",["status","-","1","tags:aAlcKdtJNx"]],
+ "result":{"player_name":"ClairesStreamer","player_connected":1,"power":1,"mode":"play","remote":1,
+  "current_title":"Nils Frahm - Says","time":1843.2,"rate":1,"can_seek":0,"mixer volume":45,
+  "playlist_cur_index":"0","playlist_timestamp":1764413900.02,"playlist_tracks":1,
+  "remoteMeta":{"id":"-140738762","title":"Nils Frahm - Says","remote_title":"Radio Swiss Classic",
+   "artwork_url":"/imageproxy/http%3A%2F%2Fcdn-profiles.tunein.com%2Fs24896%2Fimages%2Flogoq.png/image.png",
+   "remote":1},
+  "playlist_loop":[{"playlist index":0,"id":"-140738762","title":"Nils Frahm - Says",
+   "remote_title":"Radio Swiss Classic","coverid":"-140738762",
+   "artwork_url":"/imageproxy/http%3A%2F%2Fcdn-profiles.tunein.com%2Fs24896%2Fimages%2Flogoq.png/image.png",
+   "remote":1}]}}

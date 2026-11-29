@@ -1,0 +1,786 @@
+#!/usr/bin/env python3
+"""Source arbiter and display-state writer for the Streamer box.
+
+One watcher for all players (replaces streamer-soloist-event):
+
+  * MPD           (`mpc status`)
+  * Spotify       (Soloist, `soloist ctl now --json`)
+  * LMS / Lyrion  (squeezelite on this box; metadata and control through the
+                   server's JSON-RPC API, http://<lms>:9000/jsonrpc.js)
+
+Every POLL_SECS it polls each source and applies one rule: **last one started
+wins**. A source's start edge (not playing -> playing) pre-empts every other
+source that is playing (pause, or stop with STREAMER_SOURCE_PREEMPT=stop). If
+several start in the same tick, the earlier one in SOURCES wins (Spotify, LMS,
+MPD), which keeps the old Spotify-over-MPD behaviour at start-up.
+
+Auto-resume: when a source that allows it (MPD always, LMS only with
+LMS_AUTO_RESUME=1 in /etc/default/squeezelite) is paused by another one, a
+flag file <victim>-paused-by-<winner> is left in FLAG_DIR. When the winner's
+session ends (Spotify: session gone/idle; LMS: stopped/offline; MPD: stopped)
+and nothing else plays, the victim is resumed. Starting the victim by hand, or
+something else playing when the winner ends, drops the flag. The Spotify flag
+keeps its old name (mpd-paused-by-spotify; soloist.service clears it).
+
+Display state: Spotify -> /var/lib/music-display/spotify.json (unchanged),
+LMS -> /var/lib/music-display/lms.json (same schema plus server/player fields
+that the display and streamer-ir use to send LMS commands). MPD is read by the
+display directly.
+
+Adding a source: subclass Source, implement poll/playing/ended/pause/resume
+(and stop/snapshot if useful), add it to make_sources(). Nothing else changes.
+
+STREAMER_SOURCE_DRYRUN=1 changes nothing: commands are logged, not run, and
+the player states come from fixture files in STREAMER_SOURCE_FIXTURES
+(mpc-status.txt, soloist-now.json, lms-status.json; a missing file means
+"not running / unreachable"). `--once` runs a single tick and prints a summary.
+"""
+import glob
+import hashlib
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+DRY = os.environ.get('STREAMER_SOURCE_DRYRUN') == '1'
+FIXTURES = os.environ.get('STREAMER_SOURCE_FIXTURES', '')
+DISPLAY_DIR = os.environ.get('STREAMER_SOURCE_DISPLAY_DIR', '/var/lib/music-display')
+FLAG_DIR = os.environ.get('STREAMER_SOURCE_FLAG_DIR', '/var/lib/streamer')
+SQUEEZELITE_CONF = os.environ.get('STREAMER_SQUEEZELITE_CONF', '/etc/default/squeezelite')
+MACHINE_ID = os.environ.get('STREAMER_MACHINE_ID_FILE', '/etc/machine-id')
+# What a pre-empted source gets: "pause" (default) or "stop" (bit-perfect mode
+# needs the device released, see docs/plans/hires-audio.md).
+PREEMPT = os.environ.get('STREAMER_SOURCE_PREEMPT', 'pause')
+SOLOIST_DATA = '/var/lib/soloist'
+POLL_SECS = 2.0
+CMD_GAP = 4.0              # do not repeat a command to the same source within this time
+REFRESH_SECS = 30.0        # rewrite play/pause state files at least this often
+LMS_DISCOVERY_PORT = 3483
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def fixture(name):
+    """Fixture text in DRYRUN mode; None when the file does not exist."""
+    try:
+        with open(os.path.join(FIXTURES, name), encoding='utf-8') as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def run(args, timeout=5, mutate=True):
+    """Run a command; returns (rc, stdout). mutate=True is only logged in DRYRUN."""
+    if DRY and mutate:
+        log('dry-run: ' + ' '.join(args))
+        return 0, ''
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout
+    except Exception:
+        return 1, ''
+
+
+def write_state(path, payload, force=False):
+    """Atomically write a display state file when its content (minus 'updated') changed."""
+    key = json.dumps({k: v for k, v in payload.items() if k != 'updated'}, sort_keys=True)
+    try:
+        with open(path, encoding='utf-8') as stream:
+            old = json.load(stream)
+        old_key = json.dumps({k: v for k, v in old.items() if k != 'updated' and k in payload},
+                             sort_keys=True)
+    except Exception:
+        old_key = ''
+    if not force and key == old_key:
+        return False
+    os.umask(0o002)
+    d = os.path.dirname(path)
+    try:
+        os.makedirs(d, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(prefix='.source-', dir=d)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                json.dump(payload, stream, ensure_ascii=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(temp_name, 0o664)
+            os.replace(temp_name, path)
+        finally:
+            try:
+                os.unlink(temp_name)
+            except FileNotFoundError:
+                pass
+        return True
+    except Exception as exc:
+        log('state write failed (%s): %s' % (path, exc))
+        return False
+
+
+# --- sources ------------------------------------------------------------------
+
+class Source:
+    """One player. The arbiter only uses this interface."""
+    name = ''
+    state_file = None          # display state file written from snapshot(), or None
+
+    def poll(self):
+        """Refresh the cached state (called once per tick, before anything else)."""
+
+    def playing(self):
+        return False
+
+    def ended(self):
+        """The session is over (not just paused): what it pre-empted may resume."""
+        return not self.playing()
+
+    def auto_resume(self):
+        """May this source be resumed after the one that pre-empted it ended?"""
+        return False
+
+    def pause(self):
+        pass
+
+    def resume(self):
+        pass
+
+    def stop(self):
+        self.pause()
+
+    def snapshot(self):
+        """Display payload for state_file (None = nothing to write)."""
+        return None
+
+
+class Mpd(Source):
+    name = 'mpd'
+
+    def __init__(self):
+        self.state = 'stop'
+
+    def poll(self):
+        if DRY:
+            out = fixture('mpc-status.txt') or ''
+        else:
+            rc, out = run(['mpc', 'status'], mutate=False)
+        if '[playing]' in out:
+            self.state = 'play'
+        elif '[paused]' in out:
+            self.state = 'pause'
+        else:
+            self.state = 'stop'
+
+    def playing(self):
+        return self.state == 'play'
+
+    def ended(self):
+        return self.state == 'stop'
+
+    def auto_resume(self):
+        return True
+
+    def pause(self):
+        run(['mpc', '-q', 'pause'])
+
+    def resume(self):
+        run(['mpc', '-q', 'play'])
+
+    def stop(self):
+        run(['mpc', '-q', 'stop'])
+
+
+class Spotify(Source):
+    """Soloist. Polls the raw playback_state snapshot (exit 2 = no daemon, 3 = not logged in)."""
+    name = 'spotify'
+    state_file = os.path.join(DISPLAY_DIR, 'spotify.json')
+
+    def __init__(self):
+        self.cur = {'logged_in': False, 'is_active': True, 'status': 'idle', 'item': {},
+                    'position_ms': 0.0, 'timestamp_ms': 0.0, 'speed': 1.0}
+
+    def _ctl(self, *args):
+        run(['soloist', 'ctl', '-D', SOLOIST_DATA] + list(args))
+
+    def poll(self):
+        if DRY:
+            text = fixture('soloist-now.json')
+            rc, out = (0, text) if text is not None else (2, '')
+        else:
+            try:
+                r = subprocess.run(['soloist', 'ctl', '-D', SOLOIST_DATA, 'now', '--json'],
+                                   capture_output=True, text=True, timeout=5)
+                rc, out = r.returncode, r.stdout
+            except Exception:
+                return
+        if rc == 0:
+            try:
+                ev = json.loads(out)
+            except Exception:
+                return
+            self.cur['logged_in'] = True
+            self._apply(ev)
+        else:
+            self.cur.update(logged_in=False, status='idle', position_ms=0.0, timestamp_ms=0.0)
+
+    def _apply(self, ev):
+        c = self.cur
+        c['status'] = str(ev.get('status') or 'idle')
+        item = ev.get('item')
+        if isinstance(item, dict) and item:
+            c['item'] = item
+        elif c['status'] == 'idle':
+            c['item'] = {}
+        if ev.get('is_active') is not None:
+            c['is_active'] = bool(ev.get('is_active'))
+        p = ev.get('position')
+        if isinstance(p, dict):
+            c['position_ms'] = float(p.get('position_ms') or 0)
+            if p.get('timestamp_ms'):
+                c['timestamp_ms'] = float(p['timestamp_ms'])
+            if p.get('speed') is not None:
+                c['speed'] = max(0.0, float(p['speed']))
+
+    def playing(self):
+        c = self.cur
+        return c['logged_in'] and c['is_active'] and c['status'] in ('playing', 'buffering')
+
+    def ended(self):
+        c = self.cur
+        return (not c['logged_in']) or (not c['is_active']) or c['status'] == 'idle'
+
+    def pause(self):
+        self._ctl('pause')
+
+    def resume(self):
+        self._ctl('play')
+
+    def display_state(self):
+        c = self.cur
+        if not (c['logged_in'] and c['is_active']):
+            return 'stop'
+        if c['status'] in ('playing', 'buffering'):
+            return 'play'
+        if c['status'] == 'paused':
+            return 'pause'
+        return 'stop'
+
+    def item_fields(self):
+        item = self.cur.get('item') or {}
+        dec = item.get('decorations') or {}
+        ident = dec.get('identity') or {}
+        creators = []
+        for c in dec.get('creators') or []:
+            try:
+                name = (c['entity']['decorations']['identity'] or {}).get('name', '')
+                if name:
+                    creators.append(str(name))
+            except Exception:
+                pass
+        parent = ((dec.get('parent') or {}).get('entity')) or {}
+        album = str((((parent.get('decorations') or {}).get('identity')) or {}).get('name', '') or '')
+        covers = [str(c['url']) for c in (dec.get('visual_identity') or {}).get('cover') or []
+                  if isinstance(c, dict) and c.get('url')]
+        duration_ms = float(((dec.get('playback') or {}).get('duration_ms')) or 0)
+        return {'track_id': str(item.get('uri', '') or ''), 'title': str(ident.get('name', '') or ''),
+                'artist': ', '.join(creators), 'album': album,
+                'duration': max(0.0, duration_ms / 1000.0), 'art_urls': covers}
+
+    def snapshot(self):
+        st = self.display_state()
+        pos = self.cur['position_ms'] / 1000.0
+        if st == 'play' and self.cur['timestamp_ms']:
+            elapsed = (time.time() * 1000.0 - self.cur['timestamp_ms']) / 1000.0
+            pos += max(0.0, elapsed) * max(0.0, self.cur['speed'])
+        payload = {'source': 'Spotify', 'updated': time.time(), 'event': 'playback_state',
+                   'state': st, 'position': pos if st != 'stop' else 0.0}
+        payload.update(self.item_fields())
+        return payload
+
+
+# --- LMS ------------------------------------------------------------------------
+
+def read_env_file(path):
+    """KEY="value" pairs of a shell-style defaults file (comments ignored)."""
+    out = {}
+    try:
+        with open(path, encoding='utf-8') as f:
+            for line in f:
+                m = re.match(r'\s*([A-Z_][A-Z0-9_]*)=(.*)$', line)
+                if m:
+                    v = m.group(2).strip()
+                    if len(v) >= 2 and v[0] == v[-1] and v[0] in '"\'':
+                        v = v[1:-1]
+                    out[m.group(1)] = v
+    except OSError:
+        pass
+    return out
+
+
+def derived_mac(machine_id_file=MACHINE_ID):
+    """Stable, locally administered player MAC (same as bin/streamer-squeezelite)."""
+    try:
+        with open(machine_id_file) as f:
+            mid = ''.join(f.read().split())
+    except OSError:
+        mid = ''
+    h = hashlib.sha256(('streamer-squeezelite:' + mid).encode()).hexdigest()[:10]
+    return '02:' + ':'.join(h[i:i + 2] for i in range(0, 10, 2))
+
+
+MAC_RE = re.compile(r'^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$')
+
+
+def lms_config(path=SQUEEZELITE_CONF):
+    env = read_env_file(path)
+    mac = env.get('SL_MAC', '')
+    host, port = env.get('SB_SERVER_IP', ''), env.get('LMS_HTTP_PORT', '') or '9000'
+    if ':' in host and host.count(':') == 1:      # "host:port" from hand edits: the port is slimproto's
+        host = host.split(':')[0]
+    return {'name': env.get('SL_NAME') or 'ClairesStreamer',
+            'mac': mac.lower() if MAC_RE.match(mac) else derived_mac(),
+            'server': host, 'http_port': int(port) if port.isdigit() else 9000,
+            'auto_resume': env.get('LMS_AUTO_RESUME', '0') in ('1', 'yes', 'true', 'on')}
+
+
+def absolute_url(url, base):
+    url = str(url or '').strip()
+    if not url:
+        return ''
+    if url.startswith(('http://', 'https://')):
+        return url
+    if not base:
+        return ''
+    return base + (url if url.startswith('/') else '/' + url)
+
+
+def split_stream_title(text):
+    """Radio stream titles are usually "Artist - Title". Returns (artist, title) or ('', text)."""
+    text = str(text or '').strip()
+    for sep in (' - ', ' – ', ' — '):
+        if sep in text:
+            a, t = text.split(sep, 1)
+            if a.strip() and t.strip():
+                return a.strip(), t.strip()
+    return '', text
+
+
+def lms_fields(res, base):
+    """Display fields from an LMS `status - 1 tags:...` result. base = http://host:port."""
+    loop = res.get('playlist_loop') or []
+    item = loop[0] if loop and isinstance(loop[0], dict) else {}
+    remote = str(item.get('remote', res.get('remote', 0))) in ('1', 'True', 'true')
+    title = str(item.get('title') or '')
+    artist = str(item.get('artist') or item.get('trackartist') or item.get('albumartist') or '')
+    album = str(item.get('album') or '')
+    duration = float(item.get('duration') or res.get('duration') or 0)
+    meta = res.get('remoteMeta') if isinstance(res.get('remoteMeta'), dict) else {}
+    station = str(item.get('remote_title') or res.get('remote_title') or '')
+    radio = remote and not artist and duration <= 0
+    if radio:
+        current = str(res.get('current_title') or meta.get('title') or '')
+        stream = current if current and current != station else title
+        if not station and title and title != stream:
+            station = title
+        a, t = split_stream_title(stream)
+        if a and stream != station:
+            artist, title = a, t
+        else:
+            title = stream or station
+        if not artist and meta.get('artist') and meta.get('artist') != station:
+            artist = str(meta['artist'])
+        album = album or station
+    art = []
+    for url in (meta.get('artwork_url'), item.get('artwork_url')):
+        u = absolute_url(url, base)
+        if u and u not in art:
+            art.append(u)
+    cid = item.get('coverid') or item.get('artwork_track_id')
+    if cid and base:
+        cover = f'{base}/music/{cid}/cover_300x300.jpg'
+        if remote:
+            art.append(cover)            # streams: their own artwork first
+        else:
+            art.insert(0, cover)         # local library: LMS's cover first
+    if radio:
+        # The display caches art per track_id: include the title so the cover
+        # is fetched again when a station sends per-track artwork.
+        track_id = 'radio:%s|%s' % (station or item.get('url') or item.get('id') or '', title)
+    else:
+        track_id = str(item.get('id') if item.get('id') is not None else item.get('url') or
+                       f'{title}|{artist}|{album}')
+    return {'track_id': track_id, 'title': title, 'artist': artist, 'album': album,
+            'duration': max(0.0, duration), 'art_urls': art, 'remote': remote, 'station': station}
+
+
+def discover_lms(timeout=1.5):
+    """UDP discovery like squeezelite/the Squeezebox: returns (host, json_port) or None."""
+    if DRY:
+        text = fixture('lms-discovery.json')
+        if text is None:
+            return None
+        d = json.loads(text)
+        return d['host'], int(d['port'])
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            s.settimeout(timeout)
+            s.sendto(b'eIPAD\x00NAME\x00JSON\x00', ('255.255.255.255', LMS_DISCOVERY_PORT))
+            data, addr = s.recvfrom(1024)
+    except OSError:
+        return None
+    return addr[0], parse_discovery(data) or 9000
+
+
+def parse_discovery(data):
+    """JSON port from a discovery reply: 'E' then TLVs (4-byte tag, 1-byte length, value)."""
+    if not data or data[:1] != b'E':
+        return None
+    i = 1
+    while i + 5 <= len(data):
+        tag, n = data[i:i + 4], data[i + 4]
+        val = data[i + 5:i + 5 + n]
+        i += 5 + n
+        if tag == b'JSON' and val.isdigit():
+            return int(val)
+    return None
+
+
+def squeezelite_pid():
+    if DRY:
+        return None
+    rc, out = run(['systemctl', 'show', '-p', 'MainPID', '--value', 'squeezelite'], mutate=False)
+    try:
+        pid = int(out.strip())
+        return pid or None
+    except ValueError:
+        return None
+
+
+def squeezelite_server(pid):
+    """The LMS that the running squeezelite is connected to (slimproto, port 3483)."""
+    if DRY:
+        text = fixture('squeezelite-peer.txt')
+        return text.strip() if text else None
+    rc, out = run(['ss', '-Htnp', 'state', 'established', '( dport = :3483 )'], mutate=False)
+    for line in out.splitlines():
+        if pid and f'pid={pid},' not in line:
+            continue
+        parts = line.split()
+        if len(parts) >= 4:
+            peer = parts[3]
+            host = peer.rsplit(':', 1)[0].strip('[]')
+            if host.startswith('::ffff:'):
+                host = host[7:]
+            return host
+    return None
+
+
+def squeezelite_has_audio(pid):
+    """True if squeezelite holds an ALSA PCM open (it closes it after -C seconds idle)."""
+    if DRY:
+        return fixture('squeezelite-pcm-open') is not None
+    if not pid:
+        return False
+    for fd in glob.glob(f'/proc/{pid}/fd/*'):
+        try:
+            if re.match(r'/dev/snd/pcmC\d+D\d+p', os.readlink(fd)):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+class Lms(Source):
+    name = 'lms'
+    state_file = os.path.join(DISPLAY_DIR, 'lms.json')
+
+    def __init__(self):
+        self.cfg, self.cfg_mtime = lms_config(), None
+        self.server = None            # (host, port) last used
+        self.next_resolve = 0.0
+        self.res = {}                 # last status result
+        self.ok = False               # last request succeeded
+        self.error = ''
+        self.service_up = False
+        self.pid = None
+        self.offline_logged = False
+
+    # transport
+    def base(self):
+        if not self.server:
+            return ''
+        host, port = self.server
+        host = f'[{host}]' if ':' in host else host
+        return f'http://{host}:{port}'
+
+    def rpc(self, cmd, mutate=True):
+        """One JSON-RPC slim.request for this player. Returns the result dict or None."""
+        params = [self.cfg['mac'], cmd]
+        if DRY:
+            if cmd[:1] == ['status']:
+                text = fixture('lms-status.json')
+                if text is None:
+                    self.error = 'LMS not reachable'
+                    return None
+                doc = json.loads(text)
+                return doc.get('result', doc)
+            if mutate:
+                log('dry-run: lms ' + json.dumps(params))
+            return {}
+        if not self.server:
+            return None
+        body = json.dumps({'id': 1, 'method': 'slim.request', 'params': params}).encode()
+        req = urllib.request.Request(self.base() + '/jsonrpc.js', data=body,
+                                     headers={'Content-Type': 'application/json'})
+        try:
+            with urllib.request.urlopen(req, timeout=3) as r:
+                doc = json.loads(r.read(1024 * 1024))
+            return doc.get('result') or {}
+        except Exception as exc:
+            self.error = f'LMS not reachable: {exc}'[:160]
+            return None
+
+    def resolve(self, now):
+        """Configured server, else the one squeezelite is connected to, else UDP discovery."""
+        if self.cfg['server']:
+            self.server = (self.cfg['server'], self.cfg['http_port'])
+            return
+        if self.server and self.ok:
+            return
+        if now < self.next_resolve:
+            return
+        self.next_resolve = now + 30
+        host = squeezelite_server(self.pid)
+        if host:
+            self.server = (host, self.cfg['http_port'])
+            return
+        found = discover_lms()
+        if found:
+            self.server = found
+        elif not self.server:
+            self.error = 'No LMS found on the network (set the server in the web UI)'
+
+    def reload_config(self):
+        try:
+            mtime = os.stat(SQUEEZELITE_CONF).st_mtime
+        except OSError:
+            mtime = 0
+        if mtime != self.cfg_mtime:
+            self.cfg, self.cfg_mtime = lms_config(), mtime
+            self.server, self.next_resolve = None, 0.0
+
+    def poll(self):
+        now = time.time()
+        self.reload_config()
+        if DRY:
+            self.service_up = fixture('lms-status.json') is not None or fixture('squeezelite-up') is not None
+        else:
+            rc, out = run(['systemctl', 'is-active', 'squeezelite'], mutate=False)
+            self.service_up = out.strip() == 'active'
+        if not self.service_up:
+            self.res, self.ok, self.error = {}, False, 'squeezelite is not running'
+            return
+        self.pid = squeezelite_pid()
+        if not DRY:
+            self.resolve(now)
+        elif not self.server:
+            self.server = ('lms.invalid', self.cfg['http_port'])
+        res = self.rpc(['status', '-', '1', 'tags:aAlcKdtJNx'], mutate=False)
+        if res is None:
+            self.res, self.ok = {}, False
+            if not self.cfg['server']:
+                self.next_resolve = min(self.next_resolve, now + 10)
+                if not DRY:
+                    self.server = None
+            if squeezelite_has_audio(self.pid):
+                if not self.offline_logged:
+                    log('lms: server unreachable but squeezelite still has the audio device open; '
+                        'treating LMS as not playing, no action taken')
+                    self.offline_logged = True
+            return
+        self.offline_logged = False
+        self.res, self.ok = res, True
+        self.error = '' if self.connected() else 'Player is not connected to LMS'
+
+    def connected(self):
+        return self.ok and str(self.res.get('player_connected', 1)) not in ('0', 'False', 'false')
+
+    def mode(self):
+        if not self.connected() or str(self.res.get('power', 1)) in ('0', 'False'):
+            return 'stop'
+        m = str(self.res.get('mode') or 'stop')
+        return m if m in ('play', 'pause', 'stop') else 'stop'
+
+    def playing(self):
+        return self.mode() == 'play'
+
+    def ended(self):
+        return self.mode() == 'stop'
+
+    def auto_resume(self):
+        return self.cfg['auto_resume']
+
+    def pause(self):
+        self.rpc(['pause', '1'])
+
+    def resume(self):
+        self.rpc(['play'] if self.mode() == 'stop' else ['pause', '0'])
+
+    def stop(self):
+        self.rpc(['stop'])
+
+    def snapshot(self):
+        st = self.mode()
+        payload = {'source': 'LMS', 'updated': time.time(), 'event': 'status', 'state': st,
+                   'position': float(self.res.get('time') or 0) if st != 'stop' else 0.0,
+                   'player_id': self.cfg['mac'], 'player_name': str(self.res.get('player_name') or
+                                                                    self.cfg['name']),
+                   'server': (f'{self.server[0]}:{self.server[1]}' if self.server and self.ok else ''),
+                   'connected': self.connected(), 'error': self.error,
+                   'tracks': int(self.res.get('playlist_tracks') or 0),
+                   'volume': self.res.get('mixer volume')}
+        if self.ok and self.res.get('playlist_loop'):
+            payload.update(lms_fields(self.res, self.base()))
+        else:
+            payload.update(track_id='', title='', artist='', album='', duration=0.0, art_urls=[],
+                           remote=False, station='')
+        return payload
+
+
+# --- arbiter ----------------------------------------------------------------------
+
+class Arbiter:
+    def __init__(self, sources, flag_dir=FLAG_DIR, preempt=PREEMPT):
+        self.sources = list(sources)
+        self.by_name = {s.name: s for s in self.sources}
+        self.flag_dir = flag_dir
+        self.preempt_action = preempt if preempt in ('pause', 'stop') else 'pause'
+        self.was = {s.name: False for s in self.sources}
+        self.started = {s.name: 0.0 for s in self.sources}
+        self.last_cmd = {}
+        self.last_write = {}
+        self.seq = 0
+
+    def flag_path(self, victim, winner):
+        return os.path.join(self.flag_dir, f'{victim}-paused-by-{winner}')
+
+    def flags(self):
+        out = []
+        for p in glob.glob(os.path.join(self.flag_dir, '*-paused-by-*')):
+            victim, _, winner = os.path.basename(p).partition('-paused-by-')
+            out.append((victim, winner, p))
+        return out
+
+    def drop(self, path):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+    def command(self, src, action):
+        now = time.monotonic()
+        if now - self.last_cmd.get((src.name, action), -1e9) < CMD_GAP:
+            return False
+        self.last_cmd[(src.name, action)] = now
+        getattr(src, action)()
+        return True
+
+    def tick(self):
+        for s in self.sources:
+            try:
+                s.poll()
+            except Exception as exc:
+                log(f'{s.name}: poll failed: {exc}')
+        playing = {s.name: bool(s.playing()) for s in self.sources}
+
+        # Start edges: newest wins; within one tick the earlier source in the list wins.
+        self.seq += 1
+        for i, s in enumerate(self.sources):
+            if playing[s.name] and not self.was[s.name]:
+                self.started[s.name] = self.seq + (len(self.sources) - i) / (len(self.sources) + 1)
+                log(f'{s.name}: started')
+                for victim, _, path in self.flags():
+                    if victim == s.name:
+                        self.drop(path)       # the user started it again by hand
+
+        active = [s for s in self.sources if playing[s.name]]
+        if len(active) > 1:
+            winner = max(active, key=lambda s: self.started[s.name])
+            for s in active:
+                if s is winner:
+                    continue
+                if self.command(s, self.preempt_action):
+                    log(f'{s.name}: {self.preempt_action} (last started: {winner.name})')
+                    if s.auto_resume():
+                        os.makedirs(self.flag_dir, exist_ok=True)
+                        with open(self.flag_path(s.name, winner.name), 'a'):
+                            pass
+
+        # Auto-resume: checked every tick, not only on the winner's stop edge (Spotify
+        # usually goes "paused" first and the session only ends later).
+        for victim, winner, path in self.flags():
+            v, w = self.by_name.get(victim), self.by_name.get(winner)
+            # (A victim still reported as playing right after its pause is not a reason to drop:
+            # starting it by hand is caught by its start edge above.)
+            if v is None or w is None or not v.auto_resume():
+                self.drop(path)
+                continue
+            if playing.get(winner) or not w.ended():
+                continue
+            self.drop(path)
+            if any(playing.values()):
+                log(f'{victim}: not resumed, another source is playing')
+            else:
+                log(f'{victim}: resume ({winner} ended)')
+                v.resume()
+
+        self.was = playing
+        self.write_states()
+        return playing
+
+    def write_states(self):
+        for s in self.sources:
+            if not s.state_file:
+                continue
+            try:
+                payload = s.snapshot()
+            except Exception as exc:
+                log(f'{s.name}: snapshot failed: {exc}')
+                continue
+            if payload is None:
+                continue
+            wrote = write_state(s.state_file, payload)
+            if not wrote and payload.get('state') in ('play', 'pause') \
+                    and time.time() - self.last_write.get(s.name, 0) >= REFRESH_SECS:
+                wrote = write_state(s.state_file, payload, force=True)
+            if wrote:
+                self.last_write[s.name] = time.time()
+
+
+def make_sources():
+    # Order = tie-break when several start in the same tick (first wins).
+    return [Spotify(), Lms(), Mpd()]
+
+
+def main(argv):
+    arb = Arbiter(make_sources())
+    if '--once' in argv:
+        playing = arb.tick()
+        print(json.dumps({'playing': playing, 'flags': sorted(os.path.basename(p) for *_, p in arb.flags())}))
+        return 0
+    log('streamer-source-event: watching ' + ', '.join(s.name for s in arb.sources)
+        + (' (dry run)' if DRY else '') + f', pre-empt = {arb.preempt_action}')
+    while True:
+        started = time.monotonic()
+        arb.tick()
+        time.sleep(max(0.2, POLL_SECS - (time.monotonic() - started)))
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

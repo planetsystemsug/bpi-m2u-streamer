@@ -1,0 +1,5 @@
+{"id":1,"method":"slim.request","params":["02:5a:11:00:00:01",["status","-","1","tags:aAlcKdtJNx"]],
+ "result":{"player_name":"ClairesStreamer","player_connected":1,"power":1,"mode":"play","remote":1,
+  "time":3.1,"rate":1,"can_seek":0,"mixer volume":45,"playlist_cur_index":"0","playlist_tracks":1,
+  "playlist_loop":[{"playlist index":0,"id":"-140738762","title":"Radio Swiss Classic",
+   "coverid":"-140738762","artwork_url":"html/images/radio.png","remote":1}]}}

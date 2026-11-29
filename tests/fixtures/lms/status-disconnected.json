@@ -1,0 +1,3 @@
+{"id":1,"method":"slim.request","params":["02:5a:11:00:00:01",["status","-","1","tags:aAlcKdtJNx"]],
+ "result":{"player_name":"ClairesStreamer","player_connected":0,"power":0,"mode":"stop",
+  "mixer volume":50,"playlist_tracks":0}}

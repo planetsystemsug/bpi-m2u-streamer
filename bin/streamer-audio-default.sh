@@ -87,7 +87,7 @@ if [ "$marker" != "${target:-onboard}" ]; then
         amixer -c "$target" sset PCM "${PCM_VOLUME}%" >/dev/null 2>&1 || true
     fi
     systemctl try-restart streamer-pulseaudio 2>/dev/null || true
-    systemctl try-restart mpd soloist 2>/dev/null || true
+    systemctl try-restart mpd soloist squeezelite 2>/dev/null || true
     echo "${target:-onboard}" > "$marker_file"
 fi
 flock -u 9
