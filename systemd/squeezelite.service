@@ -1,0 +1,22 @@
+[Unit]
+# Streamer box: the LMS player. Debian's squeezelite package only ships a SysV
+# init script (running as root, -o default), so this native unit replaces it
+# (a unit in /etc/systemd/system wins over the generated one). The command line
+# is built by /usr/local/bin/streamer-squeezelite from /etc/default/squeezelite
+# and /etc/default/streamer-player. Disabled until the web UI (tab LMS) turns it on.
+Description=Squeezelite LMS player (Streamer box)
+After=streamer-audio-default.service sound.target network-online.target
+Wants=network-online.target
+
+[Service]
+# System user created at install (useradd -r -g audio squeezelite). Not
+# DynamicUser: its read-only /var/lib would block the shared EQ controls file
+# (/var/lib/streamer-eq/alsaequal.bin, mapped read-write by every player).
+User=squeezelite
+Group=audio
+ExecStart=/usr/local/bin/streamer-squeezelite
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -646,6 +646,13 @@ def ws_command(cmd, host='127.0.0.1', port=1234, timeout=3.0):
                 raise OSError('websocket closed by camilladsp')
     finally:
         try:
+            # A masked close frame (code 1000), so CamillaDSP does not log
+            # "Lost connection: WebSocket protocol error" for every command.
+            close_mask = os.urandom(4)
+            sock.sendall(bytes([0x88, 0x82]) + close_mask + bytes(b ^ close_mask[i % 4] for i, b in enumerate(b'\x03\xe8')))
+        except OSError:
+            pass
+        try:
             sock.close()
         except OSError:
             pass

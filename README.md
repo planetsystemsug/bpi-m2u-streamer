@@ -163,7 +163,7 @@ Soloist builds expire 90 days after their build date (exit code 10). `streamer-s
 | `systemd/streamer-pulseaudio.service` | `/etc/systemd/system/` | Runs PulseAudio in system mode (root, group audio) after the audio-default scan; restarted on card switch |
 | `systemd/soloist.service` | `/etc/systemd/system/` | Runs Soloist as user `soloist`, name `PLAYER_NAME` from `/etc/default/streamer-player`, data dir `/var/lib/soloist`, 1 GB cache, initial volume 100% (brings Spotify closer to MPD in loudness), WebSocket API on 127.0.0.1:8934; clears the MPD-paused flag on start |
 | `bin/streamer-source-event`<br>`systemd/streamer-source-event.service` | `/usr/local/bin/`<br>`/etc/systemd/system/` | Source arbiter for MPD, Spotify and LMS (last one started wins, MPD auto-resume) and display state files `/var/lib/music-display/spotify.json` and `lms.json`. Alias `streamer-soloist-event.service` |
-| `default/squeezelite`<br>`bin/streamer-squeezelite`<br>`systemd/squeezelite.service.d/10-streamer.conf` | `/etc/default/squeezelite`<br>`/usr/local/bin/`<br>`/etc/systemd/system/squeezelite.service.d/` | Optional LMS player: settings (written by the web UI), wrapper that builds the squeezelite command line, drop-in that makes the Debian unit use it |
+| `default/squeezelite`<br>`bin/streamer-squeezelite`<br>`systemd/squeezelite.service` | `/etc/default/squeezelite`<br>`/usr/local/bin/`<br>`/etc/systemd/system/` | Optional LMS player: settings (written by the web UI), wrapper that builds the squeezelite command line, native unit that replaces Debian's SysV init script (user `squeezelite`, group `audio`) |
 | `bin/streamer-soloist-mdns`<br>`systemd/soloist.service.d/10-mdns-lan.conf` | `/usr/local/bin/`<br>`/etc/systemd/system/soloist.service.d/` | Publishes Soloist's Spotify Connect service via avahi with the LAN addresses (Soloist itself advertises the WireGuard address, so phones could not find it for pairing); rewritten on every Soloist start |
 | `bin/streamer-soloist-update.sh`<br>`systemd/streamer-soloist-update.{service,timer}` | `/usr/local/bin/`<br>`/etc/systemd/system/` | Weekly Soloist re-download from soloist-builds.spotifycdn.com |
 | `default/streamer-player` | `/etc/default/streamer-player` (kept if present) | `PLAYER_NAME` (default `ClairesStreamer`): the one name of the box in Spotify Connect and LMS, read by `soloist.service` and `streamer-squeezelite`; web UI: System, Player name |
@@ -173,7 +173,7 @@ Soloist builds expire 90 days after their build date (exit code 10). `streamer-s
 | `systemd/streamer-eq-restore.service` | `/etc/systemd/system/` | Oneshot at boot (and after a card switch): creates the shared EQ controls file and re-applies `/etc/streamer-eq.json` (bands, preamp) |
 | `udev/99-usb-audio.rules` | `/etc/udev/rules.d/` | Runs the script on sound-card add/remove events |
 | `mpd/mpd.conf` | `/etc/mpd.conf` | Music dir `/mnt/music_library`, bound to 0.0.0.0; includes the generated `/etc/mpd_local.conf` (`soxr` resampler, ALSA output: shared = `streamer_out` (alsaequal EQ or the CamillaDSP loopback, then `dmixer`) at `AUDIO_RATE`, exclusive = `streamer_hw` at the track's rate) |
-| `systemd/mnt-music-library.mount.d/10-rescan.conf` | `/etc/systemd/system/mnt-music-library.mount.d/` | Runs `mpc update` after every mount of the music library |
+| `systemd/mnt-music_library.mount.d/10-rescan.conf` | `/etc/systemd/system/mnt-music_library.mount.d/` | Runs `mpc update` after every mount of the music library |
 | `systemd/mpd.service.d/10-after-audio-default.conf` | `/etc/systemd/system/mpd.service.d/` | Orders MPD after the audio-default scan |
 | `systemd/mpd.service.d/20-volume.conf` | `/etc/systemd/system/mpd.service.d/` | Sets MPD's software volume to 85% on every start (MPD only saves it on a clean shutdown, so it came back at 100% after a power-off) |
 | `overlay/bpi-m2u-ili9486.dts` | `/boot/overlay-user/` (compiled to `.dtbo`) | Device tree overlay for the ILI9486 SPI panel (spi0, rotate 90, `bgr`) and its touch controller (spidev at CS1); enabled with `user_overlays=bpi-m2u-ili9486` in `/boot/armbianEnv.txt` |
@@ -250,10 +250,11 @@ cp mpd/mpd.conf /etc/mpd.conf
 # one player name for Spotify and LMS; takes over an old SOLOIST_NAME from /etc/default/streamer-soloist
 [ -e /etc/default/streamer-player ] || /usr/local/bin/streamer-config player-init
 cp systemd/*.service systemd/*.timer /etc/systemd/system/
-install -Dm644 systemd/mnt-music-library.mount.d/10-rescan.conf \
-    /etc/systemd/system/mnt-music-library.mount.d/10-rescan.conf
+install -Dm644 systemd/mnt-music_library.mount.d/10-rescan.conf \
+    /etc/systemd/system/mnt-music_library.mount.d/10-rescan.conf
 install -Dm644 systemd/mpd.service.d/10-after-audio-default.conf \
     /etc/systemd/system/mpd.service.d/10-after-audio-default.conf
+install -Dm644 systemd/mpd.service.d/20-volume.conf /etc/systemd/system/mpd.service.d/20-volume.conf
 cp udev/99-usb-audio.rules /etc/udev/rules.d/
 systemctl daemon-reload
 # generates /etc/asound.conf, /etc/mpd_local.conf and the PulseAudio sample spec/sink
@@ -291,9 +292,9 @@ bash deploy/install_bootsplash.sh
    systemctl enable --now soloist
    ```
 
-3. On a phone on the same LAN, open Spotify and pick "BPi-M2U-Streamer" in the device picker. The session is stored in `/var/lib/soloist` and restored across reboots.
+3. On a phone on the same LAN, open Spotify and pick the player name (`PLAYER_NAME` in `/etc/default/streamer-player`, default `ClairesStreamer`) in the device picker. The session is stored in `/var/lib/soloist` and restored across reboots.
 
-To pair a different account later: stop `soloist`, run `runuser -u soloist -- /usr/local/bin/soloist -n BPi-M2U-Streamer -D /var/lib/soloist --pair`, pick the device in the app, then start the service again.
+To pair a different account later: stop `soloist`, run `. /etc/default/streamer-player; runuser -u soloist -- /usr/local/bin/soloist -n "$PLAYER_NAME" -D /var/lib/soloist --pair`, pick the device in the app, then start the service again.
 
 Notes:
 - Only the paired account can control the device (Connect is per-account), and other accounts will not see it in their device picker.
@@ -312,7 +313,7 @@ mpc update
 
 Re-run it after copying new music into the library. Album art is picked up from `cover.jpg` in each album folder (MPD's default `album_art_names`).
 
-When the library is mounted, systemd runs `mpc update` through the drop-in in `systemd/mnt-music-library.mount.d/`, so new music shows up without manual rescans. With `x-systemd.automount` the mount activates on first access, which MPD's periodic scan of its music dir triggers.
+When the library is mounted, systemd runs `mpc update` through the drop-in in `systemd/mnt-music_library.mount.d/`, so new music shows up without manual rescans. With `x-systemd.automount` the mount activates on first access, which MPD's periodic scan of its music dir triggers.
 
 ## Qobuz (optional, experimental)
 
@@ -338,10 +339,12 @@ Install (disabled until switched on in the web UI):
 
 ```sh
 apt-get install -y squeezelite
-systemctl disable --now squeezelite
 install -m644 default/squeezelite /etc/default/squeezelite
-install -Dm644 systemd/squeezelite.service.d/10-streamer.conf \
-    /etc/systemd/system/squeezelite.service.d/10-streamer.conf
+# Debian's package only has a SysV init script, which starts a root player on the
+# default device right away: stop it; our native unit replaces it.
+/etc/init.d/squeezelite stop; update-rc.d squeezelite disable
+id squeezelite >/dev/null 2>&1 || useradd -r -g audio -s /usr/sbin/nologin -d /nonexistent squeezelite
+install -m644 systemd/squeezelite.service /etc/systemd/system/
 install -m755 bin/streamer-squeezelite /usr/local/bin/
 streamer-config lms-init        # stores the fixed player MAC (the player ID in LMS)
 systemctl daemon-reload

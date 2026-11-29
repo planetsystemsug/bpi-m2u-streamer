@@ -1,8 +1,7 @@
 #!/bin/bash
 # Start squeezelite (LMS player) from /etc/default/squeezelite.
-# Used as ExecStart by systemd/squeezelite.service.d/10-streamer.conf, so the
-# Debian unit's user/group and restart settings stay, but the command line is
-# built here: "-s" only when a server is set (empty = autodiscovery), a fixed
+# Used as ExecStart by systemd/squeezelite.service (our native unit; Debian
+# only ships a SysV script). The command line is built here: "-s" only when a server is set (empty = autodiscovery), a fixed
 # player MAC, and "-C" so the DAC is released when idle.
 # STREAMER_SQUEEZELITE_DRYRUN=1 prints the command instead of running it.
 set -u

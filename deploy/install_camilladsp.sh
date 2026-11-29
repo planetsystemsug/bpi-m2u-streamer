@@ -27,7 +27,7 @@ case "$(dpkg --print-architecture)" in
     *) echo "ERROR: unsupported userland $(dpkg --print-architecture) (expected armhf or arm64)" >&2; exit 1 ;;
 esac
 
-if [[ -x /usr/local/bin/camilladsp ]] && /usr/local/bin/camilladsp --version 2>/dev/null | grep -q " ${VERSION#v}\$"; then
+if [[ -x /usr/local/bin/camilladsp ]] && /usr/local/bin/camilladsp --version 2>/dev/null | grep -Eq " ${VERSION#v}( |\$)"; then
     echo "CamillaDSP $VERSION already installed."
 else
     tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT

@@ -41,6 +41,7 @@ for p in streamer_out streamer_preamp streamer_eq dmixer; do
     grep -qx "$p" "$tmp/list" && ok "EQ on: pcm $p listed" || bad "EQ on: pcm $p missing"
 done
 grep -A4 '^pcm.streamer_out' "$tmp/on.conf" | grep -q 'pcm "streamer_preamp"' && ok "EQ on: streamer_out -> preamp" || bad "EQ on: streamer_out target"
+grep -A6 '^pcm.streamer_out' "$tmp/on.conf" | grep -q 'rate 96000' && ok "EQ on: streamer_out pinned to the dmix rate" || bad "EQ on: streamer_out rate not pinned"
 grep -q 'name "EQ Preamp"' "$tmp/on.conf" && grep -q 'card 1' "$tmp/on.conf" && ok "EQ on: preamp control on card 1" || bad "EQ on: preamp control"
 grep -q '^ctl.streamer_eq' "$tmp/on.conf" && ok "EQ on: ctl.streamer_eq" || bad "EQ on: ctl missing"
 grep -q 'controls "/var/lib/streamer-eq/alsaequal.bin"' "$tmp/on.conf" && ok "EQ on: shared controls file" || bad "EQ on: controls file"

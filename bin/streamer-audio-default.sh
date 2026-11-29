@@ -279,7 +279,10 @@ eq_conf_for() {   # card, dmix format, dmix rate
         return
     fi
     # min_dB -12.5 with 26 steps = 0.5 dB per step; step 0 (possibly mute) is never used.
-    printf 'pcm.streamer_out {\n    type plug\n    slave {\n        pcm "streamer_preamp"\n        format S32_LE\n    }\n}\n'
+    # The rate is pinned to the dmix rate: with it left open, alsa-lib cannot
+    # negotiate plug -> softvol -> plug -> equal and aborts (pcm_params.c assertion,
+    # seen on the test box 2026-11-29), so every player converts once, here.
+    printf 'pcm.streamer_out {\n    type plug\n    slave {\n        pcm "streamer_preamp"\n        format S32_LE\n        rate %s\n    }\n}\n' "${3:-48000}"
     printf 'pcm.streamer_preamp {\n    type softvol\n    slave.pcm "plug:streamer_eq"\n    control {\n        name "EQ Preamp"\n        card %s\n    }\n    min_dB -12.5\n    max_dB 0.0\n    resolution 26\n}\n' "$1"
     printf 'pcm.streamer_eq {\n    type equal\n    slave.pcm "plug:dmixer"\n    library "%s"\n    module "Eq10"\n    controls "%s"\n}\n' "$EQ_LADSPA" "$EQ_CONTROLS"
 }
@@ -304,7 +307,11 @@ mpd_conf_for() {
         # shellcheck disable=SC2059
         printf "audio_output {\n    type            \"alsa\"\n    name            \"DAC (bit-perfect, exclusive)\"\n    device          \"streamer_hw\"\n    format          \"*:%s:2\"\n    auto_resample   \"no\"\n    auto_channels   \"no\"\n    auto_format     \"yes\"\n    dop             \"no\"\n$mixer}\n" "$bits"
     else
-        printf 'audio_output {\n    type            "alsa"\n    name            "DAC (shared, %s Hz)"\n    device          "%s"\n    format          "%s:%s:2"\n    auto_resample   "no"\n    auto_channels   "no"\n    auto_format     "no"\n    mixer_type      "software"\n}\n' \
+        # auto_format must stay "yes": MPD's "no" opens the PCM with
+        # SND_PCM_NO_AUTO_FORMAT, which also stops the plugs inside the EQ chain
+        # from converting to float (EINVAL, seen on the test box). The rate still
+        # matches the dmix exactly, so nothing but MPD's soxr resamples.
+        printf 'audio_output {\n    type            "alsa"\n    name            "DAC (shared, %s Hz)"\n    device          "%s"\n    format          "%s:%s:2"\n    auto_resample   "no"\n    auto_channels   "no"\n    auto_format     "yes"\n    mixer_type      "software"\n}\n' \
             "$rate" "$SHARED_PCM" "$rate" "$bits"
     fi
 }

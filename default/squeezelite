@@ -3,9 +3,9 @@
 # this file; edit by hand only while the service is stopped, then
 # `systemctl restart squeezelite`.
 #
-# The Debian unit is used with the drop-in
-# /etc/systemd/system/squeezelite.service.d/10-streamer.conf, which starts
-# /usr/local/bin/streamer-squeezelite; that wrapper turns these values into
+# The native unit /etc/systemd/system/squeezelite.service (it replaces
+# Debian's SysV init script) starts /usr/local/bin/streamer-squeezelite;
+# that wrapper turns these values into
 # the squeezelite command line (so "-s" is only passed when a server is set).
 # streamer-source-event and streamer-config read the same file.
 #
