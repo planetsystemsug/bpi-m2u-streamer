@@ -1,0 +1,9 @@
+# REW exports for each speaker, combined into one Equalizer APO file
+Preamp: -1 dB
+Channel: L
+Filter 1: ON PK Fc 45 Hz Gain -6.5 dB Q 4.2
+Filter 2: ON PK Fc 90 Hz Gain 2.0 dB Q 3
+Channel: R
+Filter 1: ON PK Fc 52 Hz Gain -5 dB Q 3
+Channel: ALL
+Filter: ON HS Fc 10000 Hz Gain -1 dB

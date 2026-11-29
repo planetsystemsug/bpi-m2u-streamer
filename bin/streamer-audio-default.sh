@@ -69,6 +69,7 @@ AUDIO_MODE=shared # shared | exclusive
 AUDIO_RATE=96000  # shared mode: the fixed dmix rate (clamped to the card)
 AUDIO_MIXER=software  # exclusive mode: software | hardware (DAC volume control, if it has one)
 EQ_BYPASS=0       # set by streamer-config (eq_bypass); 1 = EQ off
+EQ_BACKEND=alsaequal  # alsaequal | camilladsp (room EQ) | none
 # shellcheck source=/dev/null
 [ -r "$DEFAULTS" ] && . "$DEFAULTS"
 case "$AUDIO_MODE" in shared|exclusive) ;; *) AUDIO_MODE=shared ;; esac
@@ -249,11 +250,29 @@ conf_for() {
 EQ_CONTROLS=/var/lib/streamer-eq/alsaequal.bin
 EQ_LADSPA=/usr/lib/ladspa/caps.so
 eq_plugins_present() { [ -e "$EQ_LADSPA" ] && compgen -G '/usr/lib/*/alsa-lib/libasound_module_pcm_equal.so' >/dev/null; }
-eq_active() { [ "$EQ_BYPASS" != 1 ] && [ "$AUDIO_MODE" != exclusive ] && eq_plugins_present; }
-eq_conf_for() {
+eq_active() { [ "$EQ_BACKEND" = alsaequal ] && [ "$EQ_BYPASS" != 1 ] && [ "$AUDIO_MODE" != exclusive ] && eq_plugins_present; }
+# EQ_BACKEND=camilladsp (room EQ, docs/plans/room-eq.md): streamer_out feeds a dmix on
+# the snd-aloop card at the dmix rate; CamillaDSP (camilladsp.service) captures the
+# other end, applies room EQ + user EQ and plays to plug:dmixer, so dmixer, the
+# readiness check and DAC handling stay unchanged. Only in shared mode and only
+# while the loopback card exists (it may appear after the DAC at boot; its udev
+# event then re-runs this script, and the changed chain restarts the players).
+is_loopback() { [ "$(card_id "$1")" = Loopback ]; }
+loopback_present() { grep -q '\[Loopback' "$SND_PROC/cards" 2>/dev/null; }
+chain_name() {
+    if [ "$EQ_BACKEND" = camilladsp ] && [ "$AUDIO_MODE" != exclusive ] && loopback_present; then echo camilladsp
+    elif eq_active; then echo alsaequal; else echo none; fi
+}
+eq_conf_for() {   # card, dmix format, dmix rate
     # The ctl exists whenever the plugins do, so bands can be set while bypassed.
     if eq_plugins_present; then
         printf 'ctl.streamer_eq {\n    type equal\n    library "%s"\n    module "Eq10"\n    controls "%s"\n}\n' "$EQ_LADSPA" "$EQ_CONTROLS"
+    fi
+    if [ "$(chain_name)" = camilladsp ]; then
+        printf 'pcm.streamer_loop {\n    type dmix\n    ipc_key %d\n    ipc_perm 0660\n    ipc_gid audio\n    slave {\n        pcm "hw:Loopback,0,0"\n        rate %s\n        channels 2\n        format S32_LE\n    }\n}\n' \
+            $((5679001 + ${3:-44100} / 100)) "${3:-44100}"
+        printf 'pcm.streamer_out {\n    type plug\n    slave.pcm "streamer_loop"\n}\n'
+        return
     fi
     if ! eq_active; then
         printf 'pcm.streamer_out {\n    type plug\n    slave.pcm "dmixer"\n}\n'
@@ -265,7 +284,7 @@ eq_conf_for() {
     printf 'pcm.streamer_eq {\n    type equal\n    slave.pcm "plug:dmixer"\n    library "%s"\n    module "Eq10"\n    controls "%s"\n}\n' "$EQ_LADSPA" "$EQ_CONTROLS"
 }
 # The whole asound.conf: base PCMs (card, format, dmix rate) plus the EQ chain.
-asound_conf_for() { conf_for "$@"; eq_conf_for "$1"; }
+asound_conf_for() { conf_for "$@"; eq_conf_for "$@"; }
 # --- eq chain end ---
 
 # MPD's audio output. Shared: into the dmix at its exact rate/format, MPD's
@@ -339,7 +358,8 @@ marker_for() {
 }
 
 # Without a USB card, fall back to the first (onboard) card so "dmixer" still exists.
-first_card() { for c in "$SND_SYS"/card*; do [ -e "$c" ] && { n="${c##*/}"; echo "${n#card}"; return; }; done; }
+# The loopback (room EQ) is never an output card.
+first_card() { for c in "$SND_SYS"/card*; do [ -e "$c" ] || continue; n="${c##*/}"; n="${n#card}"; is_loopback "$n" || { echo "$n"; return; }; done; }
 usb_card() { for c in "$SND_SYS"/card*; do n="${c##*/}"; n="${n#card}"; is_usb_card "$n" && { echo "$n"; return; }; done; }
 # A card chosen in the setup UI wins while it is present; otherwise the USB card, else onboard.
 forced_card() { [ -n "$AUDIO_CARD" ] || return 0; for c in "$SND_SYS"/card*; do [ -e "$c/id" ] && [ "$(cat "$c/id")" = "$AUDIO_CARD" ] && { n="${c##*/}"; echo "${n#card}"; return; }; done; }
@@ -434,6 +454,13 @@ if [ "$hw2" = "$hw" ] && [ "$marker" != "$want_marker" ]; then
         systemctl -q is-active "$u" 2>/dev/null && running+=("$u")
     done
     systemctl stop mpd soloist squeezelite streamer-pulseaudio 2>/dev/null || true
+    # CamillaDSP holds dmixer (the card) and the loopback open: (re)start it before
+    # the players, or stop it when the chain no longer uses it.
+    if [ "$(chain_name)" = camilladsp ]; then
+        systemctl restart camilladsp 2>/dev/null || true
+    else
+        systemctl stop camilladsp 2>/dev/null || true
+    fi
     if [ ${#running[@]} -gt 0 ]; then systemctl start "${running[@]}" 2>/dev/null || true; fi
     # The "EQ Preamp" softvol control is per card and starts at 0 dB: set it again.
     systemctl start --no-block streamer-eq-restore.service 2>/dev/null || true

@@ -58,6 +58,17 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
                         accent-color: var(--accent); background: none; border: 0; }
 .eq .v { font-variant-numeric: tabular-nums; color: var(--muted); }
 .off { opacity: .45; pointer-events: none; }
+textarea { width: 100%; min-height: 120px; padding: 10px; font: 13px/1.4 ui-monospace, monospace; color: var(--text);
+           background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; }
+.ftab { width: 100%; border-collapse: collapse; font-size: 14px; }
+.ftab td, .ftab th { padding: 4px 6px; border-top: 1px solid var(--line); text-align: right; }
+.ftab th { color: var(--muted); font-weight: normal; }
+.ftab td:first-child, .ftab th:first-child { text-align: left; }
+.ftab tr.foff td { opacity: .45; }
+#re-plot { width: 100%; height: auto; display: block; margin-top: 8px; }
+#re-plot text { fill: var(--muted); font-size: 10px; }
+.warnlist { color: var(--danger); font-size: 13px; margin: 6px 0 0; padding-left: 18px; }
 </style>
 </head>
 <body>
@@ -116,6 +127,7 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
     <button class="act sec" onclick="post('audio/test',{side:'left'})">Test left</button>
     <button class="act sec" onclick="post('audio/test',{side:'right'})">Test right</button>
     <button class="act sec" onclick="post('audio/test',{side:'both'})">Left, then right</button>
+    <button class="act sec" onclick="tab='room';buildTabs();show();loadRoom()">Room measurement&hellip;</button>
     <p class="muted">"Automatic" uses a USB amplifier when plugged in and the onboard output otherwise.
       Players restart for a few seconds when the output changes.</p>
   </div>
@@ -162,6 +174,73 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
     </div>
     <p class="muted">Changes are heard at once, for Spotify and the music library alike. The preamp lowers the
       level by the largest boost so boosted bands cannot clip. Switching bypass restarts the players for a few seconds.</p>
+  </div>
+</section>
+
+<section id="t-room">
+  <div class="card">
+    <h2>DSP engine</h2>
+    <div id="re-engine"></div>
+    <label>EQ engine</label>
+    <select id="re-backend">
+      <option value="alsaequal">Graphic 10-band EQ (alsaequal, no room EQ)</option>
+      <option value="camilladsp">CamillaDSP (room EQ + the same 10-band EQ)</option>
+      <option value="none">Off (no EQ)</option>
+    </select>
+    <button class="act" id="reBackendSave">Apply</button>
+    <p class="muted">Room EQ needs CamillaDSP (install it with <code>deploy/install_camilladsp.sh</code>).
+      Changing the engine restarts the players for a few seconds; everything else below applies live.</p>
+  </div>
+  <div class="card">
+    <h2>Room EQ</h2>
+    <p class="muted" id="re-bp" hidden>Bit-perfect mode is on: room EQ and EQ are bypassed.</p>
+    <div id="re-summary"></div>
+    <label><input type="checkbox" id="re-on"> Room EQ on</label>
+    <button class="act" id="reAB" title="Switch room EQ on/off at the same level to compare">A/B</button>
+    <button class="act sec" id="reExport">Export</button>
+    <button class="act sec bad" id="reClear">Remove filters</button>
+    <svg id="re-plot" viewBox="0 0 640 220" role="img" aria-label="Room EQ response"></svg>
+    <div id="re-filters"></div>
+  </div>
+  <div class="card">
+    <h2>Import from REW</h2>
+    <p class="muted">In REW's EQ window: Equaliser <b>Generic</b> or <b>Equalizer APO</b>, then
+      "Export filter settings as text" (REW's CamillaDSP YAML export also works). Paste the file or pick it.
+      <code>Channel: L</code> / <code>Channel: R</code> lines give separate left/right sets; or import one
+      file per speaker with the channel set to left or right.</p>
+    <input type="file" id="re-file" accept=".txt,.yml,.yaml,text/plain">
+    <label>Filter text</label><textarea id="re-text" spellcheck="false" placeholder="Filter 1: ON PK Fc 45 Hz Gain -6.5 dB Q 4.2"></textarea>
+    <div class="grid2">
+      <div><label>Apply to</label>
+        <select id="re-target"><option value="auto">As in the file (both, or per Channel line)</option>
+          <option value="both">Both speakers</option><option value="left">Left speaker only</option>
+          <option value="right">Right speaker only</option></select></div>
+      <div><label>Name</label><input id="re-name" maxlength="60" placeholder="e.g. Living room, sofa"></div>
+    </div>
+    <button class="act" id="reImport">Import</button>
+    <ul class="warnlist" id="re-warn" hidden></ul>
+  </div>
+  <div class="card">
+    <h2>Room measurement</h2>
+    <p class="muted">Plays a test signal behind both EQs (they stay set, the signal bypasses them) with the DAC at the
+      reference volume from the Audio tab. MPD and Spotify are paused. Measure in REW on the laptop with the
+      UMIK-1 at the listening position: for a sweep use REW's "Measure" with the box as an external source
+      (or upload REW's own sweep file below), for pink noise use REW's RTA.</p>
+    <div class="grid2">
+      <div><label>Signal</label><select id="rm-signal">
+        <option value="sweep">Log sweep 20 Hz-20 kHz</option><option value="pink">Pink noise</option>
+        <option value="file">Uploaded sweep file</option></select></div>
+      <div><label>Speaker</label><select id="rm-side">
+        <option value="left">Left</option><option value="right">Right</option><option value="both">Both</option></select></div>
+      <div><label>Length (s)</label><input id="rm-sec" type="number" min="3" max="300" value="10"></div>
+      <div><label>Level (dBFS RMS)</label><input id="rm-level" type="number" min="-40" max="-6" step="1" value="-15"></div>
+    </div>
+    <button class="act" id="rmStart">Play</button>
+    <button class="act sec" id="rmStop">Stop</button>
+    <span id="rm-status" class="muted"></span>
+    <label>REW sweep file (WAV, optional)</label>
+    <input type="file" id="rm-file" accept=".wav,audio/wav">
+    <p class="muted" id="rm-upload"></p>
   </div>
 </section>
 
@@ -256,8 +335,8 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
 
 <script>
 const $ = id => document.getElementById(id);
-const TABS = [['status','Status'],['network','Network'],['audio','Audio'],['sound','Sound'],['spotify','Spotify'],
-              ['lms','LMS'],['display','Display'],['remote','Remote'],['system','System']];
+const TABS = [['status','Status'],['network','Network'],['audio','Audio'],['sound','Sound'],['room','Room EQ'],
+              ['spotify','Spotify'],['lms','LMS'],['display','Display'],['remote','Remote'],['system','System']];
 let S = null, tab = 'status';
 
 function toast(msg, err) {
@@ -301,7 +380,7 @@ $('pin').onkeydown = e => { if (e.key === 'Enter') $('loginBtn').click(); };
 function buildTabs() {
   const nav = $('tabs'); nav.textContent = '';
   for (const [id, label] of TABS) {
-    nav.append(el('button', {class: id === tab ? 'on' : '', onclick: () => { tab = id; buildTabs(); show(); }}, label));
+    nav.append(el('button', {class: id === tab ? 'on' : '', onclick: () => { tab = id; buildTabs(); show(); if (id === 'room') loadRoom(); }}, label));
     $('t-' + id).className = id === tab ? 'on' : '';
   }
 }
@@ -543,6 +622,123 @@ $('svcRestart').onclick = () => post('service', {service: $('s-svc').value, acti
 $('svcLog').onclick = async () => {
   try { const j = await api('logs/' + $('s-svc').value); const b = $('logbox'); b.hidden = false; b.textContent = j.log; b.scrollTop = b.scrollHeight; }
   catch (e) { toast(e.message, true); }
+};
+// --- Room EQ ---------------------------------------------------------------------
+let R = null;
+async function loadRoom() {
+  try { R = await api('room'); } catch (e) { return toast(e.message, true); }
+  renderRoom();
+}
+async function roomPost(path, body) { const j = await post(path, body); setTimeout(loadRoom, 300); return j; }
+const SVGNS = 'http://www.w3.org/2000/svg';
+function svg(tag, attrs, text) {
+  const e = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function plotRoom() {
+  const p = $('re-plot'); p.textContent = '';
+  const W = 640, H = 220, L = 34, B = 18, lo = Math.log10(15), hi = Math.log10(20000), top = 12, bot = -18;
+  const x = f => L + (Math.log10(f) - lo) / (hi - lo) * (W - L - 4);
+  const y = d => 4 + (top - Math.max(bot, Math.min(top, d))) / (top - bot) * (H - B - 8);
+  for (let d = bot; d <= top; d += 6) {
+    p.append(svg('line', {x1: L, x2: W - 4, y1: y(d), y2: y(d), stroke: 'var(--line)', 'stroke-width': d === 0 ? 1.5 : 0.7}));
+    p.append(svg('text', {x: L - 4, y: y(d) + 3, 'text-anchor': 'end'}, (d > 0 ? '+' : '') + d));
+  }
+  for (const f of [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000]) {
+    p.append(svg('line', {x1: x(f), x2: x(f), y1: 4, y2: H - B - 4, stroke: 'var(--line)', 'stroke-width': 0.7}));
+    p.append(svg('text', {x: x(f), y: H - 4, 'text-anchor': f === 20000 ? 'end' : 'middle'}, f >= 1000 ? f / 1000 + 'k' : f));
+  }
+  const pc = R.room.per_channel;
+  const lines = pc ? [['left', 'var(--accent)'], ['right', 'var(--danger)']] : [['left', 'var(--accent)']];
+  for (const [side, col] of lines) {
+    const pts = R.freqs.map((f, i) => x(f).toFixed(1) + ',' + y(R.curves[side][i]).toFixed(1)).join(' ');
+    p.append(svg('polyline', {points: pts, fill: 'none', stroke: col, 'stroke-width': 2}));
+  }
+  if (pc) { p.append(svg('text', {x: W - 70, y: 16, fill: 'var(--accent)'}, '— left'));
+            p.append(svg('text', {x: W - 70, y: 30, fill: 'var(--danger)'}, '— right')); }
+}
+function filterTable(side, list) {
+  const t = el('table', {class: 'ftab'}, el('tr', {}, el('th', {}, side === 'both' ? '#' : side + ' #'),
+            el('th', {}, 'Type'), el('th', {}, 'Fc (Hz)'), el('th', {}, 'Gain (dB)'), el('th', {}, 'Q'), el('th', {}, 'On')));
+  list.forEach((f, i) => {
+    const cb = el('input', {type: 'checkbox', onchange: e => roomPost('room/filter', {side, index: i, on: e.target.checked})});
+    cb.checked = f.on;
+    const tr = el('tr', {class: f.on ? '' : 'foff'}, el('td', {}, String(i + 1)), el('td', {}, f.type + (f.slope ? ' ' + f.slope + ' dB/oct' : '')),
+                  el('td', {}, String(f.fc)), el('td', {}, f.gain === undefined ? '' : String(f.gain)),
+                  el('td', {}, f.q === undefined ? '' : String(f.q)), el('td', {}, cb));
+    t.append(tr);
+  });
+  return t;
+}
+function renderRoom() {
+  if (!R) return;
+  const c = R.camilladsp, eng = $('re-engine'); eng.textContent = '';
+  eng.append(row('Engine', pill(R.backend === 'camilladsp' ? 'CamillaDSP' : (R.backend === 'none' ? 'off' : 'graphic EQ (alsaequal)'),
+                               R.backend === 'camilladsp' ? 'ok' : '')),
+             row('CamillaDSP', pill(!c.installed ? 'not installed' : (c.active ? (c.state || 'running') : 'stopped'),
+                                   c.active ? 'ok' : 'bad')));
+  if (c.active && c.load !== null) eng.append(row('DSP load / clipped samples', el('span', {class: 'muted'}, c.load.toFixed(1) + ' % / ' + c.clipped)));
+  $('re-backend').value = R.backend;
+  $('re-bp').hidden = !R.bit_perfect;
+  const r = R.room, has = r.left.length || r.right.length;
+  const sm = $('re-summary'); sm.textContent = '';
+  sm.append(row(has ? [el('b', {}, r.name || 'REW filters'), el('div', {class: 'muted'}, 'imported ' + (r.imported || '?') +
+                (r.per_channel ? ` · ${r.left.length} left / ${r.right.length} right` : ` · ${r.left.length} filters`) +
+                (r.file_preamp_db !== null && r.file_preamp_db !== undefined ? ` · file preamp ${r.file_preamp_db} dB` : ''))]
+                    : el('span', {class: 'muted'}, 'No room EQ imported yet.'),
+                pill('total preamp ' + R.preamp_db + ' dB')));
+  if (has && R.backend !== 'camilladsp') sm.append(el('p', {class: 'muted'}, 'The filters apply once the EQ engine is CamillaDSP.'));
+  $('re-on').checked = r.enabled; $('re-on').disabled = !has;
+  $('reAB').disabled = !has; $('reAB').textContent = r.enabled ? 'A/B: now A (room EQ on)' : 'A/B: now B (room EQ off)';
+  $('reClear').disabled = !has; $('reExport').disabled = !has;
+  plotRoom();
+  const fl = $('re-filters'); fl.textContent = '';
+  if (r.per_channel) { fl.append(filterTable('left', r.left), filterTable('right', r.right)); }
+  else if (has) fl.append(filterTable('both', r.left));
+  const m = R.measure;
+  $('rm-status').textContent = m.running ? `${m.phase}: ${m.signal}, ${m.side}` : (m.error ? 'failed: ' + m.error : (m.phase || ''));
+  $('rmStart').disabled = m.running;
+  $('rm-upload').textContent = R.upload ? `Stored: ${R.upload.name} (${R.upload.channels} ch, ${R.upload.rate} Hz, ${R.upload.seconds} s)` : 'No sweep file stored.';
+  if (m.running) { clearTimeout(renderRoom.t); renderRoom.t = setTimeout(() => { if (tab === 'room') loadRoom(); }, 1500); }
+}
+$('reBackendSave').onclick = () => roomPost('eq/backend', {backend: $('re-backend').value});
+$('re-on').onchange = e => roomPost('room/enable', {on: e.target.checked});
+$('reAB').onclick = () => roomPost('room/enable', {on: !R.room.enabled});
+$('reClear').onclick = () => confirm('Remove all room EQ filters?') && roomPost('room/clear', {});
+$('reExport').onclick = async () => {
+  const r = await fetch('/api/room/export'); if (!r.ok) return toast('Export failed', true);
+  const a = el('a', {href: URL.createObjectURL(await r.blob()), download: 'room-eq.txt'}); document.body.append(a); a.click(); a.remove();
+};
+$('re-file').onchange = e => {
+  const f = e.target.files[0]; if (!f) return;
+  if (f.size > 60000) { toast('That file is too large for a filter list.', true); return; }
+  const rd = new FileReader(); rd.onload = () => { $('re-text').value = rd.result; if (!$('re-name').value) $('re-name').value = f.name.replace(/\.[^.]*$/, ''); };
+  rd.readAsText(f);
+};
+$('reImport').onclick = async () => {
+  const w = $('re-warn'); w.hidden = true; w.textContent = '';
+  try {
+    const j = await api('room/import', {text: $('re-text').value, target: $('re-target').value, name: $('re-name').value});
+    toast(j.message);
+    if (j.warnings && j.warnings.length) { for (const x of j.warnings) w.append(el('li', {}, x)); w.hidden = false; }
+    loadRoom();
+  } catch (e) { toast(e.message, true); }
+};
+$('rmStart').onclick = () => roomPost('room/measure', {signal: $('rm-signal').value, side: $('rm-side').value,
+                                                       seconds: $('rm-sec').value, level_db: $('rm-level').value});
+$('rmStop').onclick = () => roomPost('room/measure/stop', {});
+$('rm-file').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  toast('Uploading ' + f.name + '…');
+  try {
+    const r = await fetch('/api/room/signal', {method: 'POST', headers: {'Content-Type': 'audio/wav', 'X-File-Name': encodeURIComponent(f.name)}, body: f});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || 'Upload failed');
+    toast(j.message); $('rm-signal').value = 'file'; loadRoom();
+  } catch (err) { toast(err.message, true); }
+  e.target.value = '';
 };
 load().then(() => { if (!S) showLogin(); });
 setInterval(() => { if (!document.hidden && S && tab === 'status') load(); }, 15000);

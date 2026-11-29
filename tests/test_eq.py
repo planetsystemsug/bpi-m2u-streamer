@@ -120,13 +120,30 @@ class EqTest(unittest.TestCase):
         self.assertFalse(any('EQ Preamp' in c[0] for c in m.calls))
         self.assertTrue(any('-s' in c[0] for c in m.calls))
 
-    def test_unknown_backend(self):
-        Path(self.tmp, 'eq.json').write_text('{"eq_backend": "camilladsp"}')
-        st = self.m.eq_state()
+    def test_backend_comes_from_streamer_audio(self):
+        Path(self.tmp, 'eq.json').write_text('{"eq_backend": "camilladsp"}')   # old key: ignored
+        self.assertEqual(self.m.eq_state()['backend'], 'alsaequal')
+        m = load(self.tmp, 'EQ_BACKEND=bogus\n')
+        self.assertEqual(m.eq_state()['backend'], 'alsaequal')                # unknown: default
+        m = load(self.tmp, 'EQ_BACKEND=camilladsp\n')
+        self.assertEqual(m.eq_state()['backend'], 'camilladsp')
+        self.assertEqual(sorted(m.eq_state()['backends']), ['alsaequal', 'camilladsp', 'none'])
+
+    def test_engine_off_blocks_changes(self):
+        m = load(self.tmp, 'EQ_BACKEND=none\n')
+        st = m.eq_state()
         self.assertFalse(st['available'])
-        self.assertIn('camilladsp', st['reason'])
-        with self.assertRaises(self.m.UserError):
-            self.m.eq_set([0] * 10)
+        self.assertIn('off', st['reason'])
+        with self.assertRaises(m.UserError):
+            m.eq_set([0] * 10)
+
+    def test_camilladsp_backend_regenerates_config(self):
+        m = load(self.tmp, 'EQ_BACKEND=camilladsp\n')
+        m.eq_set([3, 0, 0, 0, 0, 0, 0, 0, 0, -2])
+        cfg = (Path(m.CDSP_CONFIG)).read_text()
+        self.assertIn('description: "user EQ"', cfg)
+        self.assertIn('gain: 3.0', cfg)
+        self.assertEqual(json.loads(Path(self.tmp, 'eq.json').read_text())['bands'][0], 3)
 
     def test_restore(self):
         self.m.eq_preset('Loudness')

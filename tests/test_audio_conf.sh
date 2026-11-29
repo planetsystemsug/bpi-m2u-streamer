@@ -20,12 +20,13 @@ bad() { echo "FAIL $1"; fail=1; }
 } > "$tmp/lib.sh"
 grep -q '^asound_conf_for()' "$tmp/lib.sh" || { echo "FAIL eq chain block not found"; exit 1; }
 
-gen() {   # gen <EQ_BYPASS> <AUDIO_MODE> <plugins present: 1|0>
+gen() {   # gen <EQ_BYPASS> <AUDIO_MODE> <plugins present: 1|0> [EQ_BACKEND]
     (
         # shellcheck disable=SC1091
         . "$tmp/lib.sh"
-        EQ_BYPASS=$1; AUDIO_MODE=$2
+        EQ_BYPASS=$1; AUDIO_MODE=$2; EQ_BACKEND=${4:-alsaequal}
         if [ "$3" = 1 ]; then eq_plugins_present() { true; }; else eq_plugins_present() { false; }; fi
+        loopback_present() { true; }
         asound_conf_for 1 S32_LE 96000
     )
 }
@@ -56,4 +57,12 @@ for case in "1 shared 1 bypass" "0 exclusive 1 bit-perfect" "0 shared 0 no-plugi
         ! grep -q '^ctl.streamer_eq' "$tmp/off.conf" && ok "$4: no ctl without plugins" || bad "$4: ctl without plugins"
     fi
 done
+
+# Room EQ engine: streamer_out -> dmix on the loopback at the dmix rate; no alsaequal PCMs.
+gen 0 shared 1 camilladsp > "$tmp/cdsp.conf"
+grep -A3 '^pcm.streamer_out' "$tmp/cdsp.conf" | grep -q 'slave.pcm "streamer_loop"' && ok "camilladsp: streamer_out -> loopback" || bad "camilladsp: streamer_out target"
+grep -A8 '^pcm.streamer_loop' "$tmp/cdsp.conf" | grep -q 'rate 96000' && ok "camilladsp: loopback at the dmix rate" || bad "camilladsp: loopback rate"
+! grep -q '^pcm.streamer_eq\|^pcm.streamer_preamp' "$tmp/cdsp.conf" && ok "camilladsp: no alsaequal pcms" || bad "camilladsp: alsaequal pcms present"
+gen 0 exclusive 1 camilladsp > "$tmp/cdsp-x.conf"
+grep -A3 '^pcm.streamer_out' "$tmp/cdsp-x.conf" | grep -q 'slave.pcm "dmixer"' && ok "camilladsp + bit-perfect: plain" || bad "camilladsp + bit-perfect: not bypassed"
 exit $fail

@@ -16,6 +16,10 @@
   streamer-config pin [new]        print the setup PIN / generate a new one
   streamer-config lms-init         write a fixed player MAC into /etc/default/squeezelite (once)
   streamer-config reboot|poweroff
+  streamer-config eq-backend none|camilladsp     switch the EQ engine (restarts the players)
+  streamer-config camilladsp-config              write the CamillaDSP config (camilladsp.service runs it)
+  streamer-config room-import <file> [auto|both|left|right]   import a REW filter export
+  streamer-config room on|off                    room EQ on/off (live, no dropout)
 
 The web UI is protected by a 6-digit PIN that is shown on the display's menu
 (Info) and printed to the journal at start. It is plain HTTP for the LAN, so the
@@ -47,8 +51,16 @@ import subprocess
 import sys
 import threading
 import time
+import wave
 from http import HTTPStatus
 from pathlib import Path
+
+# DSP helpers (REW import, filter maths, CamillaDSP config): installed next to this script's
+# share dir, or found in the repo checkout (lib/).
+for _d in ('/usr/local/lib/streamer', str(Path(__file__).resolve().parent.parent / 'lib')):
+    if os.path.isfile(os.path.join(_d, 'streamer_dsp.py')) and _d not in sys.path:
+        sys.path.insert(0, _d)
+import streamer_dsp as dsp  # noqa: E402
 
 DRY = os.environ.get('STREAMER_CONFIG_DRYRUN') == '1'
 STATE_DIR = Path(os.environ.get('STREAMER_CONFIG_STATE', '/var/lib/streamer-config'))
@@ -82,8 +94,15 @@ if DRY and not Path(AUDIO_SCRIPT).exists():
         os.environ.setdefault('STREAMER_SND_SYS', str(REPO_DIR / 'tests' / 'fixtures' / 'snd' / 'sys'))
     os.environ.setdefault('STREAMER_NO_CACHE', '1')
 
+ROOM_EQ_FILE = STATE_DIR / 'room-eq.json'
+CDSP_DIR = Path(os.environ.get('STREAMER_CAMILLADSP_DIR', str(STATE_DIR / 'camilladsp') if DRY else '/var/lib/camilladsp'))
+CDSP_CONFIG = CDSP_DIR / 'camilladsp.yml'
+CDSP_BIN = '/usr/local/bin/camilladsp'
+CDSP_PORT = 1234
+MEASURE_DIR = STATE_DIR / 'measure'
+
 SERVICES = ['mpd', 'soloist', 'squeezelite', 'music-display', 'streamer-ir', 'streamer-pulseaudio',
-            'streamer-source-event', 'avahi-daemon', 'streamer-config']
+            'streamer-source-event', 'avahi-daemon', 'camilladsp', 'streamer-config']
 IR_ACTIONS = ['play_pause', 'play', 'pause', 'stop', 'next', 'prev', 'next_artist', 'prev_artist',
               'vol_up', 'vol_down', 'mute', 'source', 'menu']
 
@@ -608,7 +627,8 @@ def audio_cards():
     if DRY and (not Path('/proc/asound/cards').exists() or os.environ.get('STREAMER_SND_PROC')):
         text = (' 0 [Codec          ]: H3_Audio_Codec - H3 Audio Codec\n'
                 ' 1 [audio          ]: USB-Audio - SMSL usb audio\n'
-                ' 2 [sun9ihdmi      ]: sun9i-hdmi - sun9i-hdmi\n')
+                ' 2 [sun9ihdmi      ]: sun9i-hdmi - sun9i-hdmi\n'
+                ' 7 [Loopback       ]: Loopback - Loopback\n')
     else:
         try:
             text = Path('/proc/asound/cards').read_text()
@@ -617,6 +637,8 @@ def audio_cards():
     cards = []
     for m in re.finditer(r'^\s*(\d+) \[(\S+)\s*\]: (\S+) - (.*)$', text, re.M):
         num, cid, driver, name = m.groups()
+        if cid == 'Loopback':
+            continue                    # snd-aloop for CamillaDSP, never an output
         usb = driver.startswith('USB') or 'usb' in readlink(f'/sys/class/sound/card{num}/device')
         cards.append({'num': int(num), 'id': cid, 'name': name.strip(), 'usb': usb})
     return cards
@@ -779,10 +801,13 @@ def subprocess_detached(args):
     subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
-def audio_test(side='both'):
-    """Play a spoken test sound: left only, right only, or alternating left then right."""
+def audio_test(side='both', signal='voice'):
+    """Play a spoken test sound: left only, right only, or alternating left then right.
+    signal 'sweep' or 'pink' plays a room measurement signal instead (see room_measure)."""
     if side not in ('left', 'right', 'both'):
         raise UserError('Unknown test.')
+    if signal in ('sweep', 'pink'):
+        return room_measure(signal, side)
     for ch in {'left': [1], 'right': [2], 'both': [1, 2]}[side]:
         rc, out = sh(['runuser', '-u', 'mpd', '--', 'speaker-test', '-D', 'default', '-t', 'wav',
                       '-c', '2', '-s', str(ch), '-l', '1'], timeout=20, mutate=True)
@@ -805,14 +830,15 @@ def audio_test(side='both'):
 #   eq_restore()          boot / card switch: re-apply the stored settings
 #
 # The settings live in EQ_FILE (/etc/streamer-eq.json, all keys optional):
-#   { "eq_backend": "alsaequal", "bands": [0, ...10], "preset": "Flat",
+#   { "bands": [0, ...10], "preset": "Flat",
 #     "presets": {"My room": [..10]}, "preamp_db": null,
 #     "alsaequal_range_db": [-48, 24] }
 # "preamp_db": null = automatic headroom (minus the largest boost); a number
 # forces it (-12..0). Bypass is not stored here but asked from the backend,
 # because the alsaequal bypass lives in the ALSA chain.
 #
-# Backends (EQ_BACKENDS, chosen by "eq_backend"): subclass EqBackend and register
+# Backends (EQ_BACKENDS, chosen by EQ_BACKEND in /etc/default/streamer-audio:
+# alsaequal (default), camilladsp, none): subclass EqBackend and register
 # the class. Contract:
 #   name                  the "eq_backend" value
 #   available()           -> (ok, reason); must be cheap and must not touch audio
@@ -851,7 +877,7 @@ def eq_settings():
         d = load_json(EQ_FILE, {})
     if not isinstance(d, dict):
         d = {}
-    d.setdefault('eq_backend', 'alsaequal')
+    d['eq_backend'] = eq_backend_name()   # EQ_BACKEND in /etc/default/streamer-audio
     bands = d.get('bands')
     if not (isinstance(bands, list) and len(bands) == len(EQ_FREQS)
             and all(isinstance(x, (int, float)) for x in bands)):
@@ -1172,6 +1198,444 @@ def eq_restore():
         applied = be.apply(d['bands'], eq_preamp(d, be.quantize(d['bands']))[0])
     return 'Equalizer restored: ' + ' '.join(f'{x:+g}' for x in applied) + \
            (' (bypassed)' if be.bypassed() else '')
+
+class CamillaDspBackend(EqBackend):
+    """The 10 user EQ bands as peaking filters in CamillaDSP, after the room EQ
+    (see "CamillaDSP engine" below). Changes are reloaded over the websocket."""
+    name = 'camilladsp'
+
+    def available(self):
+        if not cdsp_installed():
+            return False, 'CamillaDSP is not installed: run deploy/install_camilladsp.sh on the box.'
+        if not loopback_present():
+            return False, 'The ALSA loopback card is missing (modprobe snd-aloop).'
+        return True, ''
+
+    def bypassed(self):
+        return audio_defaults().get('EQ_BYPASS', '0') == '1'
+
+    def apply(self, bands, preamp_db):
+        cdsp_apply(bands)                  # CamillaDSP computes its own headroom (room + user EQ)
+        return list(bands)
+
+    def quantize_preamp(self, db):
+        return cdsp_build()[1]
+
+    def set_bypass(self, on):
+        write_audio_default('EQ_BYPASS', 1 if on else 0)
+        cdsp_apply()                       # no player restart: only the filters change
+        return 'Equalizer bypassed.' if on else 'Equalizer on.'
+
+
+class NoEqBackend(EqBackend):
+    """EQ engine off: settings are kept and apply once an engine is chosen."""
+    name = 'none'
+
+    def available(self):
+        return False, 'The EQ engine is off (Room EQ tab: engine).'
+
+    def bypassed(self):
+        return True
+
+
+EQ_BACKENDS[CamillaDspBackend.name] = CamillaDspBackend
+EQ_BACKENDS[NoEqBackend.name] = NoEqBackend
+
+
+def eq_backend_name():
+    b = audio_defaults().get('EQ_BACKEND', '') or 'alsaequal'
+    return b if b in EQ_BACKENDS else 'alsaequal'
+
+
+# --- CamillaDSP engine, EQ engine switch, room EQ ------------------------------------------
+#
+# eq_backend (EQ_BACKEND in /etc/default/streamer-audio, so streamer-audio-default.sh sees it):
+#   none        streamer_out -> dmixer
+#   alsaequal   10-band graphic EQ in ALSA (equalizer plan stage 1, the default)
+#   camilladsp  streamer_out -> snd-aloop -> CamillaDSP (room EQ + user EQ) -> dmixer
+# The CamillaDSP config is generated here from two stores and reloaded over its websocket
+# (no dropout): room EQ in /var/lib/streamer-config/room-eq.json (REW import) and the user EQ
+# (the same 10 bands, presets and EQ_BYPASS as the alsaequal backend, see "equalizer" above).
+# CamillaDspBackend below plugs the user EQ into the EqBackend contract.
+
+def audio_rate():
+    """The rate the dmix (and so the CamillaDSP loopback) really runs at: the
+    marker's RATE once the audio script has run, else the requested AUDIO_RATE."""
+    for r in (audio_marker().get('RATE'), audio_defaults().get('AUDIO_RATE'), 96000):
+        try:
+            r = int(r)
+        except (TypeError, ValueError):
+            continue
+        if 8000 <= r <= 384000:
+            return r
+    return 96000
+
+
+def cdsp_installed():
+    return DRY or os.access(CDSP_BIN, os.X_OK)
+
+
+def loopback_present():
+    if DRY:
+        return True
+    try:
+        return '[Loopback' in Path('/proc/asound/cards').read_text()
+    except OSError:
+        return False
+
+
+def room_load():
+    d = load_json(ROOM_EQ_FILE, {})
+    out = {'enabled': bool(d.get('enabled', False)), 'name': str(d.get('name', '')),
+           'imported': d.get('imported'), 'file_preamp_db': d.get('file_preamp_db')}
+    warn = []
+    for side in ('left', 'right'):
+        out[side] = [f for f in (dsp.check_filter(x, side, warn) for x in d.get(side, []) or []) if f]
+    out['per_channel'] = out['left'] != out['right']
+    return out
+
+
+def room_save(d):
+    save_json(ROOM_EQ_FILE, {k: d[k] for k in ('enabled', 'name', 'imported', 'file_preamp_db', 'left', 'right')})
+
+
+def cdsp_build(bands=None):
+    """CamillaDSP config + preamp from the room EQ store and the user EQ (bands from
+    /etc/streamer-eq.json unless given, bypass = EQ_BYPASS like the alsaequal backend)."""
+    room = room_load()
+    user_on = audio_defaults().get('EQ_BYPASS', '0') != '1'
+    if bit_perfect():
+        room['enabled'] = False
+        user_on = False
+    bands = list(bands if bands is not None else eq_settings()['bands'])
+    return dsp.camilla_config(audio_rate(), {'enabled': room['enabled'], 'left': room['left'], 'right': room['right']},
+                              {'enabled': user_on, 'bands': bands})
+
+
+def cdsp_write_config(bands=None):
+    """Write the CamillaDSP config; checked with `camilladsp --check` before it replaces the old one."""
+    cfg, preamp = cdsp_build(bands)
+    text = '# Generated by streamer-config from the room EQ and user EQ settings. Do not edit.\n' + \
+        dsp.to_yaml(cfg) + '\n'
+    CDSP_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CDSP_CONFIG.with_name(CDSP_CONFIG.name + '.new')
+    tmp.write_text(text)
+    os.chmod(tmp, 0o644)
+    if not DRY and os.access(CDSP_BIN, os.X_OK):
+        rc, out = sh([CDSP_BIN, '--check', str(tmp)], timeout=15)
+        if rc != 0:
+            tmp.unlink()
+            raise UserError('CamillaDSP rejected the generated config: ' + out[-300:])
+    os.replace(tmp, CDSP_CONFIG)
+    return preamp
+
+
+def cdsp_active():
+    if DRY:
+        return eq_backend_name() == 'camilladsp'
+    rc, out = sh(['systemctl', 'is-active', 'camilladsp'])
+    return out.strip() == 'active'
+
+
+def cdsp_apply(bands=None):
+    """Regenerate the config and make the running CamillaDSP load it. Returns the preamp in dB."""
+    preamp = cdsp_write_config(bands)
+    if eq_backend_name() != 'camilladsp' or DRY:
+        if DRY:
+            log(f'dry-run: CamillaDSP reload ({CDSP_CONFIG})')
+        return preamp
+    if not cdsp_active():
+        return preamp                      # picks the file up when it starts
+    try:
+        if dsp.ws_ok(dsp.ws_command('Reload', port=CDSP_PORT), 'Reload'):
+            return preamp
+        log('camilladsp: websocket Reload did not return Ok, sending SIGHUP')
+    except (OSError, ValueError) as exc:
+        log(f'camilladsp: websocket failed ({exc}), sending SIGHUP')
+    sh(['systemctl', 'reload', 'camilladsp'])
+    return preamp
+
+
+def cdsp_status():
+    st = {'installed': cdsp_installed(), 'active': cdsp_active(), 'loopback': loopback_present(),
+          'state': None, 'load': None, 'clipped': None}
+    if st['active'] and not DRY:
+        try:
+            for cmd, key in (('GetState', 'state'), ('GetProcessingLoad', 'load'), ('GetClippedSamples', 'clipped')):
+                r = dsp.ws_command(cmd, port=CDSP_PORT, timeout=1.5).get(cmd) or {}
+                st[key] = r.get('value')
+        except (OSError, ValueError):
+            pass
+    elif DRY and st['active']:
+        st.update(state='Running', load=3.1, clipped=0)
+    return st
+
+
+def eq_set_backend(backend):
+    if backend not in EQ_BACKENDS:
+        raise UserError('Unknown EQ engine.')
+    if backend == 'alsaequal':
+        ok, reason = AlsaEqualBackend().available()
+        if not ok:
+            raise UserError(reason)
+    if backend == 'camilladsp':
+        if not cdsp_installed():
+            raise UserError('CamillaDSP is not installed. Run deploy/install_camilladsp.sh on the box first.')
+        if not loopback_present():
+            raise UserError('The ALSA loopback card is missing (modprobe snd-aloop, see deploy/install_camilladsp.sh).')
+        if bit_perfect():
+            raise UserError('Bit-perfect mode is on; the EQ cannot be used with it.')
+    write_audio_default('EQ_BACKEND', backend)
+    if backend == 'camilladsp':
+        cdsp_write_config()
+        sh(['systemctl', 'enable', 'camilladsp'], mutate=True)
+    else:
+        sh(['systemctl', 'disable', 'camilladsp'], mutate=True)
+    # The script rewrites asound.conf, (re)starts or stops CamillaDSP and restarts the players.
+    subprocess_detached([AUDIO_SCRIPT, 'scan'])
+    names = {'none': 'off', 'alsaequal': 'alsaequal (10-band)', 'camilladsp': 'CamillaDSP'}
+    return f'EQ engine set to {names[backend]}. The players restart in a few seconds.'
+
+
+# Room EQ (REW import)
+
+def room_state():
+    r = room_load()
+    rate = audio_rate()
+    freqs = dsp.freq_grid(rate, 120, 15.0, 20000.0)
+    curves = {}
+    for side in ('left', 'right'):
+        curves[side] = [round(x, 2) for x in dsp.response_db(r[side], freqs, rate)]
+    _, preamp = cdsp_build()
+    with measure_lock:
+        m = {k: measure[k] for k in ('running', 'signal', 'side', 'phase', 'error')}
+    upload = None
+    up = MEASURE_DIR / 'upload.wav'
+    if up.exists():
+        try:
+            upload = dsp.wav_info(str(up))
+            upload['name'] = load_json(MEASURE_DIR / 'upload.json', {}).get('name', 'upload.wav')
+        except (OSError, EOFError, wave.Error):
+            upload = None
+    return {'backend': eq_backend_name(), 'bit_perfect': bit_perfect(), 'camilladsp': cdsp_status(),
+            'room': {**r, 'text': {s: [dsp.format_filter(f) for f in r[s]] for s in ('left', 'right')}},
+            'preamp_db': preamp, 'rate': rate, 'freqs': [round(f, 1) for f in freqs], 'curves': curves,
+            'measure': m, 'upload': upload}
+
+
+def room_import(text, target='auto', name=''):
+    if target not in ('auto', 'both', 'left', 'right'):
+        raise UserError('Unknown target channel.')
+    try:
+        p = dsp.parse_rew(text)
+    except dsp.ParseError as exc:
+        raise UserError(str(exc))
+    with state_lock:
+        r = room_load()
+        if target == 'auto':
+            r['left'], r['right'] = p['left'], p['right']
+        elif target == 'both':
+            src = p['left'] or p['right']
+            r['left'], r['right'] = [dict(f) for f in src], [dict(f) for f in src]
+        else:
+            r[target] = p['left'] if target == 'left' else p['right']
+            r[target] = r[target] or p['left'] or p['right']
+        r['name'] = re.sub(r'[^\w .,()+-]', '', str(name or ''))[:60] or time.strftime('REW import %Y-%m-%d %H:%M')
+        r['imported'] = time.strftime('%Y-%m-%d %H:%M')
+        r['file_preamp_db'] = p['preamp_db']
+        r['enabled'] = True
+        room_save(r)
+        pre = cdsp_apply()
+    n = {s: len(r[s]) for s in ('left', 'right')}
+    where = f'{n["left"]} filters' if r['left'] == r['right'] else f'{n["left"]} left / {n["right"]} right'
+    msg = f'Imported {where}; room EQ is on (preamp {pre:g} dB).'
+    if eq_backend_name() != 'camilladsp':
+        msg += ' It takes effect when the EQ engine is CamillaDSP.'
+    return msg, p['warnings']
+
+
+def room_enable(on):
+    with state_lock:
+        r = room_load()
+        if on and not (r['left'] or r['right']):
+            raise UserError('Import REW filters first.')
+        r['enabled'] = bool(on)
+        room_save(r)
+        cdsp_apply()
+    return 'Room EQ on.' if on else 'Room EQ off.'
+
+
+def room_filter(side, index, on):
+    if side not in ('left', 'right', 'both'):
+        raise UserError('Unknown channel.')
+    with state_lock:
+        r = room_load()
+        for s in (('left', 'right') if side == 'both' else (side,)):
+            try:
+                r[s][int(index)]['on'] = bool(on)
+            except (IndexError, ValueError, TypeError):
+                raise UserError('No such filter.')
+        room_save(r)
+        pre = cdsp_apply()
+    return f'Filter {int(index) + 1} {"on" if on else "off"} (preamp {pre:g} dB).'
+
+
+def room_clear():
+    with state_lock:
+        room_save({'enabled': False, 'name': '', 'imported': None, 'file_preamp_db': None, 'left': [], 'right': []})
+        cdsp_apply()
+    return 'Room EQ filters removed.'
+
+
+def room_export():
+    r = room_load()
+    return dsp.export_text(r['left'], r['right'], cdsp_build()[1])
+
+
+# Room measurement: plays a test signal straight into dmixer, i.e. behind every EQ (room EQ and
+# user EQ are bypassed without touching their settings), with the DAC at the reference volume.
+# REW on a laptop records it with the measurement mic.
+
+measure_lock = threading.Lock()
+measure = {'running': False, 'signal': None, 'side': None, 'phase': '', 'error': None, 'proc': None, 'stop': False}
+
+
+def _measure_card():
+    cur = audio_current()
+    return cur if cur is not None and not DRY else None
+
+
+def _pause_players():
+    sh(['mpc', '-q', 'pause'], mutate=True)
+    sh(['runuser', '-u', 'soloist', '--', SOLOIST, 'ctl', '-D', SOLOIST_DATA, 'pause'], timeout=10, mutate=True)
+
+
+def _measure_run(path, seconds, loop):
+    try:
+        _pause_players()
+        card = _measure_card()
+        vol = audio_defaults().get('PCM_VOLUME', '60')
+        if card is not None and sh(['amixer', '-c', str(card), 'sget', 'PCM'])[0] == 0:
+            sh(['amixer', '-c', str(card), 'sset', 'PCM', f'{vol}%'], mutate=True)   # reference level
+        end = time.time() + seconds
+        while True:
+            with measure_lock:
+                if measure['stop']:
+                    break
+                measure['phase'] = 'playing'
+                if DRY:
+                    proc = None
+                else:
+                    proc = subprocess.Popen(['runuser', '-u', 'mpd', '--', 'aplay', '-q', '-D', 'plug:dmixer', path],
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
+                measure['proc'] = proc
+            if proc is None:
+                log(f'dry-run: aplay -D plug:dmixer {path}')
+                while time.time() < end and not measure['stop']:
+                    time.sleep(0.2)
+                break
+            err = proc.communicate()[1].decode(errors='replace')
+            if proc.returncode != 0 and not measure['stop']:
+                raise UserError('Playback failed: ' + err[-200:])
+            if not loop or time.time() >= end:
+                break
+        with measure_lock:
+            measure['phase'] = 'stopped' if measure['stop'] else 'done'
+    except Exception as exc:
+        log(f'measurement: {exc}')
+        with measure_lock:
+            measure['error'] = str(exc)
+            measure['phase'] = 'failed'
+    finally:
+        with measure_lock:
+            measure['running'] = False
+            measure['proc'] = None
+
+
+def room_measure(signal, side, seconds=10, level_db=-15):
+    if signal not in ('sweep', 'pink', 'file'):
+        raise UserError('Unknown test signal.')
+    if side not in ('left', 'right', 'both'):
+        raise UserError('Unknown channel.')
+    try:
+        seconds = int(seconds)
+        level_db = float(level_db)
+    except (TypeError, ValueError):
+        raise UserError('Length and level must be numbers.')
+    if not 3 <= seconds <= 300:
+        raise UserError('The length must be 3 to 300 seconds.')
+    if not -40 <= level_db <= -6:
+        raise UserError('The level must be between -40 and -6 dBFS.')
+    with measure_lock:
+        if measure['running']:
+            raise UserError('A measurement signal is already playing.')
+        measure.update(running=True, signal=signal, side=side, phase='preparing', error=None, stop=False)
+    try:
+        MEASURE_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(MEASURE_DIR, 0o755)
+        rate = audio_rate()
+        if signal == 'file':
+            src = MEASURE_DIR / 'upload.wav'
+            if not src.exists():
+                raise UserError('Upload the REW sweep WAV first.')
+            path = MEASURE_DIR / f'upload-{side}.wav'
+            if not path.exists() or path.stat().st_mtime < src.stat().st_mtime:
+                dsp.route_wav(str(src), str(path), side)
+            seconds = int(dsp.wav_info(str(path))['seconds']) + 1
+            loop = False
+        else:
+            # level = RMS: a sine sweep's peak is 3 dB above its RMS
+            length = seconds if signal == 'sweep' else min(seconds, 15)
+            path = MEASURE_DIR / f'{signal}-{side}-{rate}-{length}-{level_db:g}.wav'
+            if not path.exists():
+                for old in MEASURE_DIR.glob(f'{signal}-*.wav'):
+                    old.unlink()
+                dsp.write_signal(str(path), signal, side, rate, length,
+                                 level_db + 3 if signal == 'sweep' else level_db)
+            loop = signal == 'pink'
+        os.chmod(path, 0o644)
+    except Exception:
+        with measure_lock:
+            measure.update(running=False, phase='failed')
+        raise
+    threading.Thread(target=_measure_run, args=(str(path), seconds, loop), daemon=True).start()
+    what = {'sweep': 'Log sweep', 'pink': 'Pink noise', 'file': 'Uploaded sweep'}[signal]
+    return f'{what} playing ({side}, {seconds} s). EQs are bypassed for the measurement; MPD and Spotify are paused.'
+
+
+def room_measure_stop():
+    with measure_lock:
+        measure['stop'] = True
+        p = measure['proc']
+    if p is not None:
+        try:
+            os.killpg(p.pid, 15)
+        except OSError:
+            pass
+    return 'Measurement signal stopped.'
+
+
+def room_signal_upload(data, name):
+    if len(data) < 64:
+        raise UserError('Empty file.')
+    MEASURE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = MEASURE_DIR / 'upload.tmp'
+    tmp.write_bytes(data)
+    try:
+        info = dsp.wav_info(str(tmp))
+    except (wave.Error, EOFError, OSError) as exc:
+        tmp.unlink()
+        raise UserError(f'Not a PCM WAV file ({exc}).')
+    if info['channels'] not in (1, 2) or info['width'] not in (2, 3, 4):
+        tmp.unlink()
+        raise UserError('Use a mono or stereo 16/24/32-bit PCM WAV.')
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, MEASURE_DIR / 'upload.wav')
+    for old in MEASURE_DIR.glob('upload-*.wav'):
+        old.unlink()
+    save_json(MEASURE_DIR / 'upload.json', {'name': re.sub(r'[^\w .()+-]', '', name or '')[:80] or 'upload.wav'})
+    note = '' if info['rate'] == audio_rate() else f' It is resampled from {info["rate"]} to {audio_rate()} Hz.'
+    return f'Sweep file stored ({info["channels"]} ch, {info["rate"]} Hz, {info["seconds"]} s).{note}'
 
 
 # --- Spotify -----------------------------------------------------------------
@@ -1552,7 +2016,7 @@ def full_state():
         'wifi_system': [s for s in system_ssids if s not in [x['ssid'] for x in saved]],
         'ip': d['ip'], 'hotspot_available': bool(DRY or shutil.which('hostapd')),
         'audio': audio_state(), 'spotify': spotify_state(), 'lms': lms_state(), 'display': display_state(),
-        'ir': ir_state(), 'system': system_state(), 'eq': eq_state(),
+        'ir': ir_state(), 'system': system_state(), 'eq': dict(eq_state(), camilladsp_installed=cdsp_installed()),
     }
 
 
@@ -1623,6 +2087,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise UserError('Bad request.')
         return data if isinstance(data, dict) else {}
 
+    def _upload(self):
+        """Raw WAV upload (REW's measurement sweep), up to 64 MB."""
+        n = int(self.headers.get('Content-Length') or 0)
+        if not 0 < n <= 64 * 1024 * 1024:
+            raise UserError('The file must be smaller than 64 MB.')
+        data = b''
+        while len(data) < n:
+            chunk = self.rfile.read(min(1 << 20, n - len(data)))
+            if not chunk:
+                raise UserError('Upload interrupted.')
+            data += chunk
+        from urllib.parse import unquote
+        name = unquote(self.headers.get('X-File-Name') or '')
+        self._send(200, {'ok': True, 'message': room_signal_upload(data, name)})
+
     def do_GET(self):
         path = self.path.split('?')[0]
         if path in ('/', '/index.html'):
@@ -1651,6 +2130,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._send(401, {'error': 'login required'})
             if method == 'GET':
                 return self._get(route)
+            if route == 'room/signal':
+                return self._upload()
             return self._post(route, self._body())
         except UserError as exc:
             self._send(400, {'error': str(exc)})
@@ -1686,6 +2167,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._send(200, {'networks': wifi_scan()})
         if route.startswith('logs/'):
             return self._send(200, {'log': logs(route[5:])})
+        if route == 'room':
+            return self._send(200, room_state())
+        if route == 'room/export':
+            return self._send(200, room_export(), 'text/plain; charset=utf-8',
+                              {'Content-Disposition': 'attachment; filename="room-eq.txt"'})
+        if route == 'eq':
+            return self._send(200, eq_state())
         raise UserError('Unknown request.')
 
     def _post(self, route, b):
@@ -1708,7 +2196,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif route == 'audio/quality':
             msg = audio_set_quality(str(b.get('mode', '')), b.get('rate'), b.get('mixer'))
         elif route == 'audio/test':
-            msg = audio_test(str(b.get('side', 'both')))
+            msg = audio_test(str(b.get('side', 'both')), str(b.get('signal', 'voice')))
+        elif route == 'eq/backend':
+            msg = eq_set_backend(str(b.get('backend', '')))
         elif route == 'eq/set':
             msg = eq_set(b.get('bands'))
         elif route == 'eq/preset':
@@ -1719,6 +2209,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             msg = eq_preset_delete(b.get('name'))
         elif route == 'eq/bypass':
             msg = eq_bypass(bool(b.get('on')))
+        elif route == 'room/import':
+            msg, warnings = room_import(b.get('text'), str(b.get('target', 'auto')), b.get('name', ''))
+            return self._send(200, {'ok': True, 'message': msg, 'warnings': warnings})
+        elif route == 'room/enable':
+            msg = room_enable(bool(b.get('on')))
+        elif route == 'room/filter':
+            msg = room_filter(str(b.get('side', '')), b.get('index'), bool(b.get('on')))
+        elif route == 'room/clear':
+            msg = room_clear()
+        elif route == 'room/measure':
+            msg = room_measure(str(b.get('signal', '')), str(b.get('side', 'both')), b.get('seconds', 10),
+                               b.get('level_db', -15))
+        elif route == 'room/measure/stop':
+            msg = room_measure_stop()
         elif route == 'spotify/key':
             msg = spotify_set_key(b.get('key'))
         elif route == 'spotify/name':
@@ -1803,6 +2307,18 @@ def cli(argv):
             print(json.dumps(lms_state()))
         elif cmd in ('reboot', 'poweroff'):
             print(power(cmd))
+        elif cmd == 'eq-backend':
+            print(eq_set_backend(argv[1]))
+        elif cmd == 'camilladsp-config':
+            print(f'{CDSP_CONFIG} written, preamp {cdsp_write_config():g} dB')
+        elif cmd == 'room-import':
+            msg, warnings = room_import(Path(argv[1]).read_text(errors='replace'), argv[2] if len(argv) > 2 else 'auto',
+                                        Path(argv[1]).stem)
+            for w in warnings:
+                print('warning: ' + w, file=sys.stderr)
+            print(msg)
+        elif cmd == 'room':
+            print(room_enable(argv[1] == 'on'))
         else:
             print(__doc__)
             return 2
