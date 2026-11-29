@@ -52,6 +52,12 @@ button:disabled { opacity: .5; }
 pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px;
       overflow: auto; max-height: 320px; font-size: 12px; }
 .pin { letter-spacing: .4em; font-size: 24px; text-align: center; }
+.eq { display: flex; justify-content: space-between; gap: 2px; padding: 8px 0; }
+.eq div { flex: 1; display: flex; flex-direction: column; align-items: center; font-size: 12px; min-width: 0; }
+.eq input[type=range] { writing-mode: vertical-lr; direction: rtl; width: 28px; height: 180px; padding: 0;
+                        accent-color: var(--accent); background: none; border: 0; }
+.eq .v { font-variant-numeric: tabular-nums; color: var(--muted); }
+.off { opacity: .45; pointer-events: none; }
 </style>
 </head>
 <body>
@@ -138,6 +144,27 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
   </div>
 </section>
 
+<section id="t-sound">
+  <div class="card">
+    <h2>Equalizer</h2>
+    <div id="eq-note" class="muted"></div>
+    <label style="color:var(--text)"><input type="checkbox" id="eq-bypass"> Bypass (EQ off, the signal is not processed)</label>
+    <div id="eq-body">
+      <div class="eq" id="eq-bands"></div>
+      <div class="muted" id="eq-preamp"></div>
+      <label>Preset</label>
+      <select id="eq-preset"></select>
+      <button class="act sec" id="eqFlat">Reset to flat</button>
+      <label>Save the current setting as</label>
+      <input id="eq-name" maxlength="32" placeholder="My room">
+      <button class="act" id="eqSave">Save preset</button>
+      <button class="act sec" id="eqDel">Delete selected preset</button>
+    </div>
+    <p class="muted">Changes are heard at once, for Spotify and the music library alike. The preamp lowers the
+      level by the largest boost so boosted bands cannot clip. Switching bypass restarts the players for a few seconds.</p>
+  </div>
+</section>
+
 <section id="t-spotify">
   <div class="card">
     <h2>Spotify Connect</h2>
@@ -209,7 +236,7 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
 
 <script>
 const $ = id => document.getElementById(id);
-const TABS = [['status','Status'],['network','Network'],['audio','Audio'],['spotify','Spotify'],
+const TABS = [['status','Status'],['network','Network'],['audio','Audio'],['sound','Sound'],['spotify','Spotify'],
               ['display','Display'],['remote','Remote'],['system','System']];
 let S = null, tab = 'status';
 
@@ -320,6 +347,8 @@ function render() {
   }
   $('a-vol').value = S.audio.pcm_volume;
   renderQuality(S.audio.quality);
+  // sound
+  renderEq(S.eq);
   // spotify
   const sp = S.spotify, st = $('sp-status'); st.textContent = '';
   st.append(row('Service', pill(sp.active ? 'running' : (sp.enabled ? 'stopped' : 'not set up'), sp.active ? 'ok' : 'bad')),
@@ -346,6 +375,70 @@ function render() {
   $('s-host').value = S.system.hostname; $('s-tz').value = S.system.timezone;
   const ss = $('s-svc'); if (!ss.options.length) for (const k of Object.keys(S.system.services)) if (k !== 'streamer-config') ss.append(el('option', {}, k));
 }
+
+// --- equalizer: sliders are sent live, debounced; a full reload only after preset/bypass changes ---
+let EQ = null, eqTimer = null, eqBusy = false, eqDirty = false;
+function eqFmt(x) { return (x > 0 ? '+' : '') + (+x).toFixed(1).replace(/\.0$/, ''); }
+function renderEq(eq) {
+  if (!eq) return;
+  EQ = eq;
+  const blocked = eq.bit_perfect || !eq.available;
+  $('eq-note').textContent = eq.bit_perfect ? 'Bit-perfect mode is on: the EQ is bypassed and cannot be changed.'
+    : (!eq.available ? eq.reason : (eq.bypass ? 'Bypassed: the settings below are kept but not heard.' : ''));
+  $('eq-bypass').checked = eq.bypass || eq.bit_perfect;
+  $('eq-bypass').disabled = blocked;
+  $('eq-body').className = blocked ? 'off' : '';          // still editable while bypassed
+  if (eqTimer || document.activeElement?.closest?.('#eq-bands')) { eqPreamp(); return; }   // do not fight the user
+  const box = $('eq-bands'); box.textContent = '';
+  for (const [i, b] of eq.bands.entries()) {
+    const v = el('span', {class: 'v'}, eqFmt(b.db));
+    const r = el('input', {type: 'range', min: -eq.range_db, max: eq.range_db, step: 0.5, value: b.db,
+                           'aria-label': b.label + ' Hz', 'data-i': i});
+    r.oninput = () => { v.textContent = eqFmt(r.value); eqQueue(); };
+    box.append(el('div', {}, v, r, el('span', {}, b.label)));
+  }
+  const sel = $('eq-preset'); sel.textContent = '';
+  sel.append(el('option', {value: ''}, '— custom —'));
+  for (const p of eq.presets) sel.append(el('option', {value: p.name}, p.name + (p.builtin ? '' : ' (own)')));
+  sel.value = eq.preset || '';
+  eqPreamp();
+}
+function eqBands() { return [...document.querySelectorAll('#eq-bands input')].map(r => +r.value); }
+function eqPreamp() {
+  if (!EQ) return;
+  const auto = Math.min(0, -Math.max(0, ...eqBands()));
+  $('eq-preamp').textContent = 'Preamp ' + eqFmt(EQ.preamp_auto ? auto : EQ.preamp_db) + ' dB' + (EQ.preamp_auto ? ' (automatic)' : ' (fixed in /etc/streamer-eq.json)');
+}
+function eqQueue() {
+  eqPreamp(); $('eq-preset').value = '';
+  clearTimeout(eqTimer); eqTimer = setTimeout(eqSend, 150);
+}
+async function eqSend() {
+  if (eqBusy) { eqDirty = true; return; }       // one request at a time; send the newest values afterwards
+  eqBusy = true; eqDirty = false;
+  try { await api('eq/set', {bands: eqBands()}); }
+  catch (e) { toast(e.message, true); }
+  eqBusy = false; eqTimer = null;
+  if (eqDirty) { eqTimer = setTimeout(eqSend, 0); return; }
+  try { S.eq = await api('eq'); renderEq(S.eq); } catch (e) {}
+}
+async function eqPost(path, body) {
+  try { const j = await api(path, body); toast(j.message || 'Done'); S.eq = await api('eq'); eqTimer = null; renderEq(S.eq); return j; }
+  catch (e) { toast(e.message, true); }
+}
+$('eq-preset').onchange = () => { if ($('eq-preset').value) eqPost('eq/preset', {name: $('eq-preset').value}); };
+$('eqFlat').onclick = () => eqPost('eq/preset', {name: 'Flat'});
+$('eqSave').onclick = async () => { if (await eqPost('eq/preset/save', {name: $('eq-name').value})) $('eq-name').value = ''; };
+$('eqDel').onclick = () => {
+  const p = EQ && EQ.presets.find(x => x.name === $('eq-preset').value);
+  if (!p || p.builtin) return toast('Select one of your own presets first.', true);
+  if (confirm('Delete preset "' + p.name + '"?')) eqPost('eq/preset/delete', {name: p.name});
+};
+$('eq-bypass').onchange = () => {
+  const on = $('eq-bypass').checked;
+  if (!confirm((on ? 'Bypass the equalizer?' : 'Turn the equalizer on?') + ' The players restart for a few seconds.')) { $('eq-bypass').checked = !on; return; }
+  eqPost('eq/bypass', {on});
+};
 
 $('scanBtn').onclick = async () => {
   $('scanBtn').disabled = true; toast('Scanning…');

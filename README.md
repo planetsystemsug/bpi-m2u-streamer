@@ -39,8 +39,9 @@
 - **Local library** (mp3/flac) from `/mnt/music_library`, served by MPD and controllable from any MPD client app or `mpc`.
 - **USB amp hotplug**: the audio output follows the USB amplifier when it is plugged in and falls back to onboard audio when it is not. Playback resumes on the new card without manual steps.
 - **Last one started wins**: starting Spotify pauses MPD (resumed when the Spotify session ends); starting MPD pauses Spotify.
+- **Equalizer** for all sources (10-band graphic, presets, bypass), adjusted live in the web UI; presets also from the display menu.
 - **Now-playing display** with album art, progress, a boot splash and a bouncing-logo idle screen.
-- **Setup without SSH**: a small web UI (Wi-Fi, Ethernet, audio output, Spotify key, display flip, remote key map, host name, time zone) and a touch/remote menu on the display; a fresh box with no network opens its own setup hotspot.
+- **Setup without SSH**: a small web UI (Wi-Fi, Ethernet, audio output, equalizer, Spotify key, display flip, remote key map, host name, time zone) and a touch/remote menu on the display; a fresh box with no network opens its own setup hotspot.
 - **Self-maintaining**: Soloist builds expire after 90 days, so a weekly timer fetches the latest build.
 
 ## Hardware
@@ -59,7 +60,7 @@
 
 ```
  Spotify app ──LAN──▶ Soloist ──▶ PulseAudio (system mode) ─┐
-                         │                                   ├─▶ ALSA "dmixer" (dmix, AUDIO_RATE, S32) ─▶ USB DAC
+                         │                                   ├─▶ "streamer_out" (EQ) ─▶ "dmixer" (dmix, AUDIO_RATE, S32) ─▶ USB DAC
  MPD client ──:6600─▶ MPD ───────────────────────────────────┘        (onboard as fallback)
                          ▲
         streamer-soloist-event (polls Soloist every 2 s: pauses MPD while Spotify plays,
@@ -68,8 +69,8 @@
 
 Two independent players share one ALSA card via `dmix`:
 
-- **MPD** (Debian package) serves `/mnt/music_library`, bound to `0.0.0.0:6600`, and writes to the `dmixer` PCM directly (not through PulseAudio, which Debian's ALSA config would otherwise route `default` to).
-- **Spotify Soloist** (official headless client, arm32 build from the Spotify CDN) makes the box a Spotify Connect device. It runs as user `soloist` and plays through a system-mode PulseAudio server (`streamer-pulseaudio.service`) whose single ALSA sink is the same `dmixer` PCM that MPD uses.
+- **MPD** (Debian package) serves `/mnt/music_library`, bound to `0.0.0.0:6600`, and writes to the `streamer_out` PCM (the equalizer in front of `dmixer`, see [Equalizer](#equalizer)) directly (not through PulseAudio, which Debian's ALSA config would otherwise route `default` to).
+- **Spotify Soloist** (official headless client, arm32 build from the Spotify CDN) makes the box a Spotify Connect device. It runs as user `soloist` and plays through a system-mode PulseAudio server (`streamer-pulseaudio.service`) whose single ALSA sink is the same `streamer_out` PCM that MPD uses.
 
 ### Audio routing
 
@@ -110,6 +111,35 @@ The DAC's volume control is a fixed reference level: the audio script sets it to
 
 Not yet measured on hardware (needs the test box): CPU of soxr VHQ at 96/192 kHz in PulseAudio and MPD at the same time, USB stability at 192 kHz/S32, and the exclusive hand-over in every direction. See `docs/plans/hires-audio.md`.
 
+### Equalizer
+
+One EQ for every source sits in the ALSA chain in front of the dmix, so MPD and Spotify (and Squeezelite, once added) all go through it. Stage 1 uses **alsaequal** (`libasound2-plugin-equal`) with the **caps Eq10** LADSPA plugin, both Debian packages: a 10-band graphic EQ at 31, 63, 125, 250, 500 Hz, 1, 2, 4, 8, 16 kHz. Plan and background: [docs/plans/equalizer.md](docs/plans/equalizer.md).
+
+```
+players ─▶ streamer_out (plug, S32) ─▶ streamer_preamp (softvol "EQ Preamp") ─▶ streamer_eq (Eq10, float) ─▶ dmixer
+           bypassed: streamer_out ─▶ dmixer
+```
+
+- `streamer-audio-default.sh` writes these PCMs into `/etc/asound.conf` next to `dmixer` (function `eq_conf_for`). The readiness check before restarting the players still opens `dmixer`.
+- **Live changes**: the 10 band values live in `/var/lib/streamer-eq/alsaequal.bin`, a file every player maps into memory, so moving a slider is heard at once without a restart. The file must be writable by group `audio` (mpd, pulse, squeezelite); `streamer-eq-restore.service` creates it that way at boot.
+- **Headroom**: an `EQ Preamp` softvol stage (on the card's mixer, 0.5 dB steps, 0 to -12 dB) lowers the level by the largest boost, so boosted bands cannot clip. A fixed value can be forced with `"preamp_db": -6` in `/etc/streamer-eq.json`.
+- **Bypass** (`EQ_BYPASS=1` in `/etc/default/streamer-audio`) makes `streamer_out` a plain plug on `dmixer`, so the signal is not touched. Switching it rewrites `asound.conf` and restarts the players once (`streamer-audio-default.sh reload`). The EQ is also bypassed automatically when the plugins are not installed and when bit-perfect mode (`BIT_PERFECT=1`, hi-res plan) is on; the web UI then greys the EQ out.
+- **Settings** (`/etc/streamer-eq.json`): bands in dB, the current preset, own presets, the backend. They are re-applied at boot and after a card switch by `streamer-config eq-restore` (`streamer-eq-restore.service`).
+- **Steps**: Eq10's mixer controls map 0..100 onto -48..+24 dB, so a band moves in 0.72 dB steps. Values are rounded down (never more boost than asked), so "flat" is really -0.48 dB on every band, a tiny level drop and no colouring. The real values are shown in the API (`applied_db`).
+- **Backends**: `streamer-config` talks to the EQ through an `eq_backend` interface (`"alsaequal"`, later `"camilladsp"` for parametric EQ and room correction); the contract is documented above `class EqBackend` in `bin/streamer-config`.
+
+CLI (also used by the display menu):
+
+```sh
+streamer-config eq-state                      # JSON
+streamer-config eq-preset Loudness            # Flat, Bass+, Loudness, Voice or an own preset
+streamer-config eq-set 3 2 1 0 0 0 0 1 2 3    # dB at 31 Hz .. 16 kHz, -12..+12
+streamer-config eq-bypass on|off|toggle
+amixer -D streamer_eq                         # the raw Eq10 controls (0..100)
+```
+
+Not yet measured on the box: CPU load of the EQ at 44.1/96/192 kHz.
+
 ### Spotify vs. MPD: last one started wins
 
 `streamer-soloist-event` polls `soloist ctl now --json` every 2 s. It pauses MPD when Spotify starts playing and resumes it when Spotify's session ends. If MPD is started while Spotify plays, it pauses Spotify instead. It also persists track metadata for the display.
@@ -122,18 +152,19 @@ Soloist builds expire 90 days after their build date (exit code 10). `streamer-s
 
 | Path | Deployed to | Purpose |
 |---|---|---|
-| `pulse/system.pa` | `/etc/pulse/system.pa` | PulseAudio system-mode config: one ALSA sink (`soloist-sink`) from the generated `/etc/pulse/streamer-sink.pa` (shared: `dmixer` at its rate/format; exclusive: `streamer_hw` with suspend-on-idle), plus a local unix socket with anonymous auth |
+| `pulse/system.pa` | `/etc/pulse/system.pa` | PulseAudio system-mode config: one ALSA sink (`soloist-sink`) from the generated `/etc/pulse/streamer-sink.pa` (shared: `streamer_out` = EQ, then `dmixer`, at its rate/format; exclusive: `streamer_hw` with suspend-on-idle), plus a local unix socket with anonymous auth |
 | `pulse/daemon.conf` | `/etc/pulse/daemon.conf` | `soxr-vhq` resampler; sample format/rate come from the generated `/etc/pulse/daemon.conf.d/streamer.conf` |
 | `systemd/streamer-pulseaudio.service` | `/etc/systemd/system/` | Runs PulseAudio in system mode (root, group audio) after the audio-default scan; restarted on card switch |
 | `systemd/soloist.service` | `/etc/systemd/system/` | Runs Soloist as user `soloist`, name "BPi-M2U-Streamer", data dir `/var/lib/soloist`, 1 GB cache, initial volume 100% (brings Spotify closer to MPD in loudness), WebSocket API on 127.0.0.1:8934; clears the MPD-paused flag on start |
 | `bin/streamer-soloist-event`<br>`systemd/streamer-soloist-event.service` | `/usr/local/bin/`<br>`/etc/systemd/system/` | Spotify priority (pause/resume MPD; in exclusive mode stop/resume at the saved position and hand the DAC over) and display state file `/var/lib/music-display/spotify.json` |
 | `bin/streamer-soloist-mdns`<br>`systemd/soloist.service.d/10-mdns-lan.conf` | `/usr/local/bin/`<br>`/etc/systemd/system/soloist.service.d/` | Publishes Soloist's Spotify Connect service via avahi with the LAN addresses (Soloist itself advertises the WireGuard address, so phones could not find it for pairing); rewritten on every Soloist start |
 | `bin/streamer-soloist-update.sh`<br>`systemd/streamer-soloist-update.{service,timer}` | `/usr/local/bin/`<br>`/etc/systemd/system/` | Weekly Soloist re-download from soloist-builds.spotifycdn.com |
-| `default/streamer-audio` | `/etc/default/streamer-audio` | `PCM_VOLUME` (DAC volume applied on card activation, default 60), `PCM_CONTROL` (empty = detect), `AUDIO_CARD` (force one card by id; empty = USB first), `AUDIO_MODE` (`shared` / `exclusive`), `AUDIO_RATE` (shared mode, default 96000), `AUDIO_MIXER` (exclusive mode, `software` / `hardware`) |
-| `bin/streamer-audio-default.sh` | `/usr/local/bin/` | Event-driven (`add <card>` / `remove` / `scan` all do the same): recompute the default card, detect its formats/rates, update `/etc/asound.conf`, `/etc/mpd_local.conf` and the PulseAudio sample spec and sink, restart players once the target is usable. Read-only modes `caps`, `effective`, `mixer`, `render` |
+| `default/streamer-audio` | `/etc/default/streamer-audio` | `PCM_VOLUME` (DAC volume applied on card activation, default 60), `PCM_CONTROL` (empty = detect), `AUDIO_CARD` (force one card by id; empty = USB first), `AUDIO_MODE` (`shared` / `exclusive`), `AUDIO_RATE` (shared mode, default 96000), `AUDIO_MIXER` (exclusive mode, `software` / `hardware`), `EQ_BYPASS` (1 = equalizer out of the chain) |
+| `bin/streamer-audio-default.sh` | `/usr/local/bin/` | Event-driven (`add <card>` / `remove` / `scan` all do the same): recompute the default card, detect its formats/rates, update `/etc/asound.conf`, `/etc/mpd_local.conf` and the PulseAudio sample spec and sink, restart players once the target is usable. Mode `reload` rewrites and restarts the players (EQ bypass switch). Read-only modes `caps`, `effective`, `mixer`, `render` |
 | `systemd/streamer-audio-default.service` | `/etc/systemd/system/` | Oneshot at boot, runs the script in `scan` mode after `sound.target` |
+| `systemd/streamer-eq-restore.service` | `/etc/systemd/system/` | Oneshot at boot (and after a card switch): creates the shared EQ controls file and re-applies `/etc/streamer-eq.json` (bands, preamp) |
 | `udev/99-usb-audio.rules` | `/etc/udev/rules.d/` | Runs the script on sound-card add/remove events |
-| `mpd/mpd.conf` | `/etc/mpd.conf` | Music dir `/mnt/music_library`, bound to 0.0.0.0; includes the generated `/etc/mpd_local.conf` (`soxr` resampler, ALSA output: shared = `dmixer` at `AUDIO_RATE`, exclusive = `streamer_hw` at the track's rate) |
+| `mpd/mpd.conf` | `/etc/mpd.conf` | Music dir `/mnt/music_library`, bound to 0.0.0.0; includes the generated `/etc/mpd_local.conf` (`soxr` resampler, ALSA output: shared = `streamer_out` (EQ, then `dmixer`) at `AUDIO_RATE`, exclusive = `streamer_hw` at the track's rate) |
 | `systemd/mnt-music-library.mount.d/10-rescan.conf` | `/etc/systemd/system/mnt-music-library.mount.d/` | Runs `mpc update` after every mount of the music library |
 | `systemd/mpd.service.d/10-after-audio-default.conf` | `/etc/systemd/system/mpd.service.d/` | Orders MPD after the audio-default scan |
 | `systemd/mpd.service.d/20-volume.conf` | `/etc/systemd/system/mpd.service.d/` | Sets MPD's software volume to 85% on every start (MPD only saves it on a clean shutdown, so it came back at 100% after a power-off) |
@@ -146,7 +177,7 @@ Soloist builds expire 90 days after their build date (exit code 10). `streamer-s
 | `deploy/deploy_music_display.sh` | run on the box | Installs the now-playing display: Pillow framebuffer app, C RGB565 converter, config, systemd unit, cursor-blink drop-in. Backs up the old install and rolls back if the service does not stay up |
 | `deploy/install_bootsplash.sh` | run on the box after the display is deployed | Quiet boot (serial console only), boot splash and its systemd service |
 | `deploy/tag_from_folders.py` | run on the box | Tags audio files with artist/album from `<Artist>/<Album>/file` folders |
-| `tests/run.sh`<br>`tests/fixtures/snd/` | not deployed | Local checks: shell syntax and shellcheck, fixture tests for capability detection, clamping and the generated configs (`test_audio_default.sh`), the exclusive-mode hand-over, the display format label and `streamer-config` in dry-run mode (`test_hires_python.py`). Runs on any Linux machine; nothing touches the system |
+| `tests/run.sh`<br>`tests/fixtures/snd/` | not deployed | Local checks: shell syntax and shellcheck, fixture tests for capability detection, clamping and the generated configs (`test_audio_default.sh`), the exclusive-mode hand-over, the display format label and `streamer-config` in dry-run mode (`test_hires_python.py`), the generated `asound.conf` with the EQ on/bypassed (`test_audio_conf.sh`) and the EQ backend (`test_eq.py`). Runs on any Linux machine; nothing touches the system |
 | `docs/plans/` | not deployed | Feature plans with their status |
 | `docs/img/` | not deployed | README images (boot splash, logo), rendered from the same drawing code the box uses |
 
@@ -175,7 +206,7 @@ Run as root on the box, from a checkout of this repo.
 ```sh
 # packages
 apt-get install -y mpd mpc alsa-utils avahi-daemon python3-pil python3-qrcode pulseaudio \
-    hostapd iw python3-yaml
+    hostapd iw python3-yaml libasound2-plugin-equal caps
 systemctl disable --now hostapd 2>/dev/null; systemctl mask hostapd   # only started on demand by streamer-config
 
 # Soloist (official arm32 build; streamer-soloist-update.timer keeps it fresh)
@@ -214,7 +245,8 @@ systemctl daemon-reload
 # generates /etc/asound.conf, /etc/mpd_local.conf and the PulseAudio sample spec/sink
 /usr/local/bin/streamer-audio-default.sh scan
 systemctl enable --now mpd avahi-daemon streamer-audio-default \
-    streamer-pulseaudio streamer-soloist-event streamer-soloist-update.timer streamer-ir streamer-config
+    streamer-pulseaudio streamer-soloist-event streamer-soloist-update.timer streamer-ir streamer-config \
+    streamer-eq-restore
 
 # music dir (must be world-readable)
 mkdir -p /mnt/music_library
@@ -293,6 +325,7 @@ Open the printed URL that contains the box's LAN address in a browser on the sam
 | Status | Interfaces and addresses, service states |
 | Network | Scan and join Wi-Fi (saved networks, forget), DHCP or fixed address for Wi-Fi and Ethernet, setup hotspot on/off |
 | Audio | Output card (automatic = USB first, or one card forced), DAC volume, left/right test sound; sound quality: shared mode with its rate (rates the DAC cannot do are marked) or bit-perfect mode with its volume control, plus what is running now |
+| Sound | Equalizer: 10 sliders (±12 dB, heard at once), presets Flat / Bass+ / Loudness / Voice plus own presets, bypass, preamp display; greyed out in bit-perfect mode |
 | Spotify | Store the Soloist API key (starts the service), rename the Connect device |
 | Display | Rotate the picture 180° (the touch panel follows), idle animation time |
 | Remote | Keys seen by the IR receiver, map them to actions (so a new remote can be set up from the browser) |
@@ -302,7 +335,7 @@ How it changes things: Wi-Fi and fixed addresses go to `/etc/netplan/50-streamer
 
 **Setup hotspot.** If the box has no usable address for 90 s (no Wi-Fi saved, wrong password, no cable) and `hostapd` is installed, it opens the Wi-Fi network `BPi-M2U-Setup` (WPA2, random password shown on the display) with the page at `http://192.168.4.1`; systemd-networkd's built-in DHCP server hands out addresses. The hotspot closes when Wi-Fi settings are saved; after 10 minutes without use it is dropped to retry the normal network. It can be started by hand (Network tab or display menu) and disabled with `"auto_hotspot": false` in `/etc/streamer-config.json`. Whether the Wi-Fi chip can run as an access point is not verified on this hardware.
 
-**Display menu.** Tap the left of the header (the ≡ icon) or press the remote's `menu` key (`fn` in the shipped map). With the remote, up/down (`prev_artist`/`next_artist`) move, play/pause or next confirms, prev goes back, source closes; on the touch panel tap a row (a second tap confirms) or use the BACK / ▲ / ▼ / OK buttons. The menu offers Info (address, PIN, QR code), audio output, display flip, hotspot, reboot and power off, and closes after 90 s without input. It calls the `streamer-config` CLI, so the display and the web UI share one code path.
+**Display menu.** Tap the left of the header (the ≡ icon) or press the remote's `menu` key (`fn` in the shipped map). With the remote, up/down (`prev_artist`/`next_artist`) move, play/pause or next confirms, prev goes back, source closes; on the touch panel tap a row (a second tap confirms) or use the BACK / ▲ / ▼ / OK buttons. The menu offers Info (address, PIN, QR code), audio output, Sound (EQ preset and bypass), display flip, hotspot, reboot and power off, and closes after 90 s without input. It calls the `streamer-config` CLI, so the display and the web UI share one code path.
 
 ## Display
 

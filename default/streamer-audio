@@ -31,3 +31,8 @@ AUDIO_RATE=96000
 # Exclusive mode only: "software" (MPD's volume, default) or "hardware" (the
 # DAC's own volume control, if it has one, so the data stays bit-identical).
 AUDIO_MIXER=software
+
+# Equalizer (see the Sound tab of the setup web UI). EQ_BYPASS=1 takes the EQ
+# out of the chain (the players restart once when it changes). The setup web UI
+# and the display menu write this line; the band values are in /etc/streamer-eq.json.
+EQ_BYPASS=0

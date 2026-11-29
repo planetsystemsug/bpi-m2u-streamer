@@ -13,6 +13,7 @@ for f in bin/streamer-config bin/streamer-soloist-event bin/streamer-ir; do
     python3 -B -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$f" || { echo "syntax error: $f"; fail=1; }
 done
 bash tests/test_audio_default.sh || fail=1
-python3 -B tests/test_hires_python.py || fail=1
+bash tests/test_audio_conf.sh || fail=1
+python3 -B -m unittest discover -s tests -p 'test_*.py' || fail=1
 if [ "$fail" = 0 ]; then echo "ALL OK"; else echo "FAILURES"; fi
 exit $fail

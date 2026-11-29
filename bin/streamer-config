@@ -6,6 +6,11 @@
   streamer-config audio-list       JSON list of sound cards
   streamer-config audio-set <id|auto>
   streamer-config audio-quality <shared|exclusive> [rate]   e.g. audio-quality shared 96000
+  streamer-config eq-state         JSON: equalizer bands, presets, bypass (used by the display menu)
+  streamer-config eq-set <10 dB values>   31 Hz .. 16 kHz, -12..+12
+  streamer-config eq-preset <name>
+  streamer-config eq-bypass on|off|toggle
+  streamer-config eq-restore       re-apply /etc/streamer-eq.json (boot, card switch)
   streamer-config flip-toggle      flip the display by 180 degrees (restarts the display)
   streamer-config hotspot on|off
   streamer-config pin [new]        print the setup PIN / generate a new one
@@ -785,6 +790,386 @@ def audio_test(side='both'):
     return 'Test sound played (' + side + ').'
 
 
+# --- equalizer ---------------------------------------------------------------------
+#
+# Public API (used by the web UI, the CLI and the display menu):
+#   eq_state()            -> dict, see below; cheap (no mixer calls)
+#   eq_set(bands)         10 gains in dB (-12..+12, 0.5 dB steps), applied live
+#   eq_preset(name)       apply a built-in or saved preset
+#   eq_preset_save(name)  save the current bands under a name; eq_preset_delete(name)
+#   eq_bypass(on)         take the EQ out of the signal path (may restart players)
+#   eq_restore()          boot / card switch: re-apply the stored settings
+#
+# The settings live in EQ_FILE (/etc/streamer-eq.json, all keys optional):
+#   { "eq_backend": "alsaequal", "bands": [0, ...10], "preset": "Flat",
+#     "presets": {"My room": [..10]}, "preamp_db": null,
+#     "alsaequal_range_db": [-48, 24] }
+# "preamp_db": null = automatic headroom (minus the largest boost); a number
+# forces it (-12..0). Bypass is not stored here but asked from the backend,
+# because the alsaequal bypass lives in the ALSA chain.
+#
+# Backends (EQ_BACKENDS, chosen by "eq_backend"): subclass EqBackend and register
+# the class. Contract:
+#   name                  the "eq_backend" value
+#   available()           -> (ok, reason); must be cheap and must not touch audio
+#   bypassed()            -> bool, the bypass state as the signal path has it now
+#   apply(bands, preamp)  bands: 10 dB values at EQ_FREQS, preamp: dB <= 0;
+#                         live, no dropout; returns the dB values really applied
+#                         (a backend may quantize), or None for "as asked"
+#   quantize(bands), quantize_preamp(db)   the values apply() would really use
+#   set_bypass(on)        -> message for the user
+#   prepare()             boot-time setup before apply() (files, permissions)
+# A backend that cannot do something raises UserError with a readable message.
+# Bit-perfect mode (AUDIO_MODE=exclusive in /etc/default/streamer-audio, hi-res plan)
+# overrides every backend: the EQ is reported as off and cannot be changed.
+
+EQ_FILE = Path(os.environ.get('STREAMER_EQ_FILE', '/etc/streamer-eq.json'))
+EQ_FREQS = [31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+EQ_RANGE_DB = 12.0
+EQ_PREAMP_MIN_DB = -12.0
+EQ_PRESETS = {               # dB at EQ_FREQS
+    'Flat':     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    'Bass+':    [6, 5, 4, 2, 0, 0, 0, 0, 0, 0],
+    'Loudness': [6, 4, 2, 0, -1, -1, 0, 2, 4, 5],
+    'Voice':    [-4, -3, -2, 0, 2, 3, 3, 2, 0, -2],
+}
+_eq_mem = {}                 # dry run without STREAMER_EQ_FILE: settings kept in memory
+
+
+def eq_label(f):
+    return f'{f // 1000}k' if f >= 1000 else str(f)
+
+
+def eq_settings():
+    if DRY and 'STREAMER_EQ_FILE' not in os.environ:
+        d = json.loads(json.dumps(_eq_mem))
+    else:
+        d = load_json(EQ_FILE, {})
+    if not isinstance(d, dict):
+        d = {}
+    d.setdefault('eq_backend', 'alsaequal')
+    bands = d.get('bands')
+    if not (isinstance(bands, list) and len(bands) == len(EQ_FREQS)
+            and all(isinstance(x, (int, float)) for x in bands)):
+        d['bands'] = [0.0] * len(EQ_FREQS)
+    d.setdefault('preset', 'Flat')
+    if not isinstance(d.get('presets'), dict):
+        d['presets'] = {}
+    d.setdefault('preamp_db', None)
+    return d
+
+
+def eq_save(d):
+    if DRY and 'STREAMER_EQ_FILE' not in os.environ:
+        _eq_mem.clear()
+        _eq_mem.update(json.loads(json.dumps(d)))
+        return
+    save_json(EQ_FILE, d)
+
+
+def eq_check_bands(bands):
+    if not isinstance(bands, list) or len(bands) != len(EQ_FREQS):
+        raise UserError(f'The equalizer needs {len(EQ_FREQS)} band values.')
+    out = []
+    for x in bands:
+        try:
+            x = float(x)
+        except (TypeError, ValueError):
+            raise UserError('Band values must be numbers (dB).')
+        if x != x or abs(x) > EQ_RANGE_DB:
+            raise UserError(f'Band values must be between -{EQ_RANGE_DB:g} and +{EQ_RANGE_DB:g} dB.')
+        out.append(round(x * 2) / 2)
+    return out
+
+
+def eq_preamp(d, applied):
+    """Preamp in dB (<= 0): the stored value, or automatic headroom for the largest boost."""
+    p = d.get('preamp_db')
+    if isinstance(p, (int, float)) and not isinstance(p, bool):
+        return max(EQ_PREAMP_MIN_DB, min(0.0, float(p))), False
+    return max(EQ_PREAMP_MIN_DB, 0.0 - max([0.0] + [float(x) for x in applied])), True
+
+
+def bit_perfect():
+    return audio_defaults().get('AUDIO_MODE', 'shared') == 'exclusive'
+
+
+class EqBackend:
+    name = ''
+
+    def available(self):
+        return False, 'not implemented'
+
+    def bypassed(self):
+        return False
+
+    def apply(self, bands, preamp_db):
+        raise UserError('This equalizer backend cannot apply settings.')
+
+    def set_bypass(self, on):
+        raise UserError('This equalizer backend has no bypass.')
+
+    def prepare(self):
+        pass
+
+    def quantize(self, bands):
+        """The dB values the backend will really use (for display); default: as asked."""
+        return list(bands)
+
+    def quantize_preamp(self, db):
+        return db
+
+
+class AlsaEqualBackend(EqBackend):
+    """alsaequal (libasound2-plugin-equal) with the caps Eq10 LADSPA plugin.
+
+    The chain is written by streamer-audio-default.sh (see "eq chain" there):
+    ctl "streamer_eq" holds the 10 band controls (0..100 each, mapped linearly
+    onto the Eq10 port range), the softvol "EQ Preamp" sits on the card ctl
+    "streamer". The band values live in an mmap'ed file shared by all players,
+    so changes are heard at once.
+    """
+    name = 'alsaequal'
+    CTL = 'streamer_eq'
+    CARD_CTL = 'streamer'
+    PREAMP = 'EQ Preamp'
+    PREAMP_STEPS = (-12.5, 0.5, 25)        # min_dB, step, highest index (see asound.conf)
+    CONTROLS = Path('/var/lib/streamer-eq/alsaequal.bin')
+    LADSPA = Path('/usr/lib/ladspa/caps.so')
+
+    def range_db(self):
+        r = eq_settings().get('alsaequal_range_db')
+        if isinstance(r, list) and len(r) == 2 and all(isinstance(x, (int, float)) for x in r) and r[0] < r[1]:
+            return float(r[0]), float(r[1])
+        return -48.0, 24.0                 # caps Eq10 band gain range
+
+    def raw(self, db):
+        """Mixer value 0..100 for a gain; rounded down so the EQ never boosts more than asked."""
+        lo, hi = self.range_db()
+        return max(0, min(100, int((db - lo) / (hi - lo) * 100 + 1e-9)))
+
+    def raw_db(self, raw):
+        lo, hi = self.range_db()
+        return round(lo + raw * (hi - lo) / 100, 2)
+
+    def quantize(self, bands):
+        return [self.raw_db(self.raw(b)) for b in bands]
+
+    def available(self):
+        if DRY:
+            return True, ''
+        if not self.LADSPA.exists() or not list(Path('/usr/lib').glob('*/alsa-lib/libasound_module_pcm_equal.so')):
+            return False, 'Not installed: apt-get install libasound2-plugin-equal caps'
+        return True, ''
+
+    def bypassed(self):
+        return audio_defaults().get('EQ_BYPASS', '0') == '1'
+
+    def controls(self):
+        rc, out = sh(['amixer', '-D', self.CTL, 'scontrols'])
+        names = sorted(re.findall(r"Simple mixer control '([^']+)',0", out)) if rc == 0 else []
+        if DRY and not names:
+            names = [f'{i:02d}. {eq_label(f).replace("k", " kHz") if f >= 1000 else f"{f} Hz"}'
+                     for i, f in enumerate(EQ_FREQS)]
+        if len(names) != len(EQ_FREQS):
+            raise UserError('The equalizer controls are not available (is the EQ chain in /etc/asound.conf?): '
+                            + out[:200])
+        return names
+
+    def apply(self, bands, preamp_db):
+        names = self.controls()
+        script = ''.join(f"sset '{n}' {self.raw(b)}\n" for n, b in zip(names, bands))
+        rc, out = sh(['amixer', '-q', '-D', self.CTL, '-s'], input=script, mutate=True)
+        if rc != 0:
+            raise UserError('Setting the equalizer failed: ' + out[:200])
+        self.set_preamp(preamp_db)
+        return self.quantize(bands)
+
+    def preamp_index(self, db):
+        lo, step, top = self.PREAMP_STEPS
+        # Round towards more attenuation; index 0 may be mute, so 1 is the lowest used.
+        return max(1, min(top, int((db - lo) / step + 1e-9)))
+
+    def quantize_preamp(self, db):
+        lo, step, _ = self.PREAMP_STEPS
+        return lo + self.preamp_index(db) * step
+
+    def set_preamp(self, db):
+        if self.bypassed() or bit_perfect():
+            return                          # the softvol is not in the chain, its control may not exist
+        args = ['amixer', '-q', '-D', self.CARD_CTL, 'sset', self.PREAMP, str(self.preamp_index(db))]
+        rc, out = sh(args, mutate=True)
+        if rc != 0:
+            # softvol creates its control when the PCM is first opened: open it once with silence.
+            sh(['runuser', '-u', 'mpd', '--', 'aplay', '-q', '-D', 'streamer_preamp', '-f', 'S32_LE',
+                '-r', '44100', '-c', '2', '-t', 'raw'], input='\0' * 2048, timeout=10, mutate=True)
+            rc, out = sh(args, mutate=True)
+        if rc != 0:
+            raise UserError('Setting the EQ preamp failed: ' + out[:200])
+
+    def set_bypass(self, on):
+        write_audio_default('EQ_BYPASS', 1 if on else 0)
+        subprocess_detached([AUDIO_SCRIPT, 'reload'])
+        return ('Equalizer bypassed' if on else 'Equalizer on') + '. The players restart in a few seconds.'
+
+    def prepare(self):
+        if DRY:
+            log('dry-run: prepare ' + str(self.CONTROLS))
+            return
+        d = self.CONTROLS.parent
+        d.mkdir(parents=True, exist_ok=True)
+        try:
+            gid = int(subprocess.run(['getent', 'group', 'audio'], capture_output=True, text=True)
+                      .stdout.split(':')[2])
+        except (IndexError, ValueError):
+            gid = -1
+        os.chown(d, -1, gid)
+        os.chmod(d, 0o2775)
+        sh(['amixer', '-D', self.CTL, 'scontrols'])     # creates the controls file with Eq10 defaults
+        if self.CONTROLS.exists():
+            # Every player (mpd, pulse, squeezelite) maps the file read-write.
+            os.chown(self.CONTROLS, -1, gid)
+            os.chmod(self.CONTROLS, 0o664)
+
+
+EQ_BACKENDS = {AlsaEqualBackend.name: AlsaEqualBackend}
+
+
+def eq_backend(d=None):
+    name = (d or eq_settings())['eq_backend']
+    cls = EQ_BACKENDS.get(name)
+    if cls is None:
+        raise UserError(f'Unknown equalizer backend "{name}" (known: {", ".join(EQ_BACKENDS)}).')
+    return cls()
+
+
+def eq_all_presets(d):
+    out = [{'name': n, 'builtin': True, 'bands': b} for n, b in EQ_PRESETS.items()]
+    out += [{'name': n, 'builtin': False, 'bands': b} for n, b in sorted(d['presets'].items())
+            if isinstance(b, list) and len(b) == len(EQ_FREQS)]
+    return out
+
+
+def eq_state():
+    d = eq_settings()
+    try:
+        be = eq_backend(d)
+        ok, reason = be.available()
+        bypass = be.bypassed()
+    except UserError as exc:
+        be, ok, reason, bypass = EqBackend(), False, str(exc), False
+    bp = bit_perfect()
+    applied = be.quantize(d['bands'])
+    preamp, auto = eq_preamp(d, applied)
+    preamp = be.quantize_preamp(preamp)
+    if bp:
+        reason = 'Bit-perfect mode is on: the equalizer is bypassed.'
+    return {
+        'backend': d['eq_backend'], 'backends': list(EQ_BACKENDS), 'available': ok, 'reason': reason,
+        'bypass': bypass, 'bit_perfect': bp, 'active': ok and not bypass and not bp,
+        'bands': [{'freq': f, 'label': eq_label(f), 'db': b, 'applied_db': a}
+                  for f, b, a in zip(EQ_FREQS, d['bands'], applied)],
+        'range_db': EQ_RANGE_DB, 'preamp_db': preamp, 'preamp_auto': auto,
+        'preset': d['preset'], 'presets': eq_all_presets(d),
+    }
+
+
+def eq_writable(be):
+    if bit_perfect():
+        raise UserError('Bit-perfect mode is on, so the equalizer is bypassed. Turn bit-perfect off first.')
+    ok, reason = be.available()
+    if not ok:
+        raise UserError(reason)
+
+
+def eq_apply(d, be):
+    """Store and apply; under state_lock."""
+    applied = be.apply(d['bands'], eq_preamp(d, be.quantize(d['bands']))[0])
+    eq_save(d)
+    return applied
+
+
+def eq_set(bands, preset=None):
+    bands = eq_check_bands(bands)
+    with state_lock:
+        d = eq_settings()
+        be = eq_backend(d)
+        eq_writable(be)
+        d['bands'] = bands
+        d['preset'] = preset or next((p['name'] for p in eq_all_presets(d) if p['bands'] == bands), None)
+        eq_apply(d, be)
+    return 'Equalizer set' + (f' ({d["preset"]}).' if d['preset'] else '.')
+
+
+def eq_preset(name):
+    d = eq_settings()
+    p = next((p for p in eq_all_presets(d) if p['name'] == name), None)
+    if p is None:
+        raise UserError(f'No preset called "{name}".')
+    return eq_set(p['bands'], preset=name)
+
+
+def eq_valid_preset_name(name):
+    name = (name or '').strip() if isinstance(name, str) else ''
+    if not re.fullmatch(r'[\w .+()-]{1,32}', name):
+        raise UserError('Preset names have 1 to 32 letters, digits, spaces and . + ( ) - _')
+    if name in EQ_PRESETS:
+        raise UserError(f'"{name}" is a built-in preset; pick another name.')
+    return name
+
+
+def eq_preset_save(name):
+    name = eq_valid_preset_name(name)
+    with state_lock:
+        d = eq_settings()
+        if name not in d['presets'] and len(d['presets']) >= 20:
+            raise UserError('At most 20 own presets; delete one first.')
+        d['presets'][name] = d['bands']
+        d['preset'] = name
+        eq_save(d)
+    return f'Preset "{name}" saved.'
+
+
+def eq_preset_delete(name):
+    with state_lock:
+        d = eq_settings()
+        if name not in d['presets']:
+            raise UserError(f'No own preset called "{name}".')
+        del d['presets'][name]
+        if d['preset'] == name:
+            d['preset'] = None
+        eq_save(d)
+    return f'Preset "{name}" deleted.'
+
+
+def eq_bypass(on):
+    with state_lock:
+        be = eq_backend()
+        if bit_perfect():
+            raise UserError('Bit-perfect mode is on, so the equalizer is already bypassed.')
+        if not on:
+            eq_writable(be)
+        if bool(on) == be.bypassed():
+            return 'Equalizer is already ' + ('bypassed.' if on else 'on.')
+        return be.set_bypass(bool(on))
+
+
+def eq_restore():
+    """Boot and card switch: prepare the backend and re-apply the stored settings."""
+    with state_lock:
+        d = eq_settings()
+        be = eq_backend(d)
+        ok, reason = be.available()
+        if not ok:
+            return 'Equalizer not restored: ' + reason
+        be.prepare()
+        if bit_perfect():
+            return 'Equalizer not restored: bit-perfect mode is on.'
+        applied = be.apply(d['bands'], eq_preamp(d, be.quantize(d['bands']))[0])
+    return 'Equalizer restored: ' + ' '.join(f'{x:+g}' for x in applied) + \
+           (' (bypassed)' if be.bypassed() else '')
+
+
 # --- Spotify -----------------------------------------------------------------
 
 def soloist_name():
@@ -1002,7 +1387,7 @@ def full_state():
         'wifi_system': [s for s in system_ssids if s not in [x['ssid'] for x in saved]],
         'ip': d['ip'], 'hotspot_available': bool(DRY or shutil.which('hostapd')),
         'audio': audio_state(), 'spotify': spotify_state(), 'display': display_state(),
-        'ir': ir_state(), 'system': system_state(),
+        'ir': ir_state(), 'system': system_state(), 'eq': eq_state(),
     }
 
 
@@ -1130,6 +1515,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _get(self, route):
         if route == 'state':
             return self._send(200, full_state())
+        if route == 'eq':
+            return self._send(200, eq_state())
         if route == 'wifi/scan':
             return self._send(200, {'networks': wifi_scan()})
         if route.startswith('logs/'):
@@ -1157,6 +1544,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             msg = audio_set_quality(str(b.get('mode', '')), b.get('rate'), b.get('mixer'))
         elif route == 'audio/test':
             msg = audio_test(str(b.get('side', 'both')))
+        elif route == 'eq/set':
+            msg = eq_set(b.get('bands'))
+        elif route == 'eq/preset':
+            msg = eq_preset(b.get('name'))
+        elif route == 'eq/preset/save':
+            msg = eq_preset_save(b.get('name'))
+        elif route == 'eq/preset/delete':
+            msg = eq_preset_delete(b.get('name'))
+        elif route == 'eq/bypass':
+            msg = eq_bypass(bool(b.get('on')))
         elif route == 'spotify/key':
             msg = spotify_set_key(b.get('key'))
         elif route == 'spotify/name':
@@ -1212,6 +1609,18 @@ def cli(argv):
             print(audio_set(argv[1]))
         elif cmd == 'audio-quality':
             print(audio_set_quality(argv[1], argv[2] if len(argv) > 2 else None))
+        elif cmd == 'eq-state':
+            print(json.dumps(eq_state()))
+        elif cmd == 'eq-set':
+            print(eq_set(argv[1:]))
+        elif cmd == 'eq-preset':
+            print(eq_preset(argv[1]))
+        elif cmd == 'eq-bypass':
+            if argv[1] not in ('on', 'off', 'toggle'):
+                raise IndexError
+            print(eq_bypass(not eq_state()['bypass'] if argv[1] == 'toggle' else argv[1] == 'on'))
+        elif cmd == 'eq-restore':
+            print(eq_restore())
         elif cmd == 'flip-toggle':
             print(display_set(flip=not display_state()['flip']))
         elif cmd == 'hotspot':

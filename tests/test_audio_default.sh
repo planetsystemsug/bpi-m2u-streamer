@@ -50,10 +50,10 @@ out="$(run render 1)"
 has "shared: dmix rate"   "        rate 96000" "$out"
 has "shared: dmix format" "        format S32_LE" "$out"
 has "shared: mpd format"  'format          "96000:32:2"' "$out"
-has "shared: mpd device"  'device          "dmixer"' "$out"
+has "shared: mpd device"  'device          "streamer_out"' "$out"
 has "shared: pulse rate"  "default-sample-rate = 96000" "$out"
 has "shared: pulse fmt"   "default-sample-format = s32le" "$out"
-has "shared: pulse sink"  "device=dmixer sink_name=soloist-sink rate=96000 format=s32le" "$out"
+has "shared: pulse sink"  "device=streamer_out sink_name=soloist-sink rate=96000 format=s32le" "$out"
 has "shared: default->dmix" 'slave.pcm "dmixer"' "$out"
 has "marker" "MODE=shared
 RATE=96000

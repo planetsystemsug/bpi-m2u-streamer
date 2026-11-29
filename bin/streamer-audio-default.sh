@@ -40,6 +40,7 @@
 #   streamer-audio-default.sh effective <cardnum> "FORMAT RATE" after clamping (RATE=native in exclusive)
 #   streamer-audio-default.sh mixer <cardnum>    the playback volume control that would be used
 #   streamer-audio-default.sh render <cardnum>   print every generated file instead of writing it
+# Mode reload (streamer-config, EQ bypass or engine switch): rewrite the files and restart the players.
 ACTION="$1"; CARD="${2:-}"; CARD="${CARD#card}"
 
 # Paths can be redirected for tests (fixtures instead of the real /proc and /sys).
@@ -54,7 +55,7 @@ PULSE_SINK_PA=/etc/pulse/streamer-sink.pa
 marker_file=/run/streamer-audio-active
 
 # The PCM the players use in shared mode (the equalizer plan points this at its chain).
-SHARED_PCM=dmixer
+SHARED_PCM=streamer_out
 # Rates offered in the setup UI and matched against continuous ranges.
 STD_RATES="44100 48000 88200 96000 176400 192000 352800 384000"
 # Preferred formats, best first: 32-bit container keeps software volume and
@@ -67,6 +68,7 @@ AUDIO_CARD=""     # card id (from /proc/asound/cards) forced by the setup UI; em
 AUDIO_MODE=shared # shared | exclusive
 AUDIO_RATE=96000  # shared mode: the fixed dmix rate (clamped to the card)
 AUDIO_MIXER=software  # exclusive mode: software | hardware (DAC volume control, if it has one)
+EQ_BYPASS=0       # set by streamer-config (eq_bypass); 1 = EQ off
 # shellcheck source=/dev/null
 [ -r "$DEFAULTS" ] && . "$DEFAULTS"
 case "$AUDIO_MODE" in shared|exclusive) ;; *) AUDIO_MODE=shared ;; esac
@@ -233,6 +235,39 @@ conf_for() {
         "$key" "$card" "$rate" "$fmt" "$card" "$def_slave" "$card" "$card"
 }
 
+# --- eq chain begin (docs/plans/equalizer.md; tests/test_audio_conf.sh extracts this block) ---
+# In shared mode all players write to "streamer_out". With the EQ on:
+#   streamer_out (plug, S32) -> streamer_preamp (softvol "EQ Preamp", headroom)
+#     -> plug -> streamer_eq (alsaequal + caps Eq10, float) -> plug -> dmixer
+# With the EQ bypassed (EQ_BYPASS=1, AUDIO_MODE=exclusive, or the plugins not
+# installed) streamer_out is a plain plug on dmixer, so nothing is processed.
+# (In exclusive mode the players use streamer_hw anyway.)
+# Live changes (bands, preamp) need no restart: the 10 band values live in the
+# mmap'ed file EQ_CONTROLS, shared by every process that has the PCM open, and
+# the preamp is a softvol control on the card. Only switching bypass rewrites
+# this file, and the players are then restarted (mode "reload").
+EQ_CONTROLS=/var/lib/streamer-eq/alsaequal.bin
+EQ_LADSPA=/usr/lib/ladspa/caps.so
+eq_plugins_present() { [ -e "$EQ_LADSPA" ] && compgen -G '/usr/lib/*/alsa-lib/libasound_module_pcm_equal.so' >/dev/null; }
+eq_active() { [ "$EQ_BYPASS" != 1 ] && [ "$AUDIO_MODE" != exclusive ] && eq_plugins_present; }
+eq_conf_for() {
+    # The ctl exists whenever the plugins do, so bands can be set while bypassed.
+    if eq_plugins_present; then
+        printf 'ctl.streamer_eq {\n    type equal\n    library "%s"\n    module "Eq10"\n    controls "%s"\n}\n' "$EQ_LADSPA" "$EQ_CONTROLS"
+    fi
+    if ! eq_active; then
+        printf 'pcm.streamer_out {\n    type plug\n    slave.pcm "dmixer"\n}\n'
+        return
+    fi
+    # min_dB -12.5 with 26 steps = 0.5 dB per step; step 0 (possibly mute) is never used.
+    printf 'pcm.streamer_out {\n    type plug\n    slave {\n        pcm "streamer_preamp"\n        format S32_LE\n    }\n}\n'
+    printf 'pcm.streamer_preamp {\n    type softvol\n    slave.pcm "plug:streamer_eq"\n    control {\n        name "EQ Preamp"\n        card %s\n    }\n    min_dB -12.5\n    max_dB 0.0\n    resolution 26\n}\n' "$1"
+    printf 'pcm.streamer_eq {\n    type equal\n    slave.pcm "plug:dmixer"\n    library "%s"\n    module "Eq10"\n    controls "%s"\n}\n' "$EQ_LADSPA" "$EQ_CONTROLS"
+}
+# The whole asound.conf: base PCMs (card, format, dmix rate) plus the EQ chain.
+asound_conf_for() { conf_for "$@"; eq_conf_for "$1"; }
+# --- eq chain end ---
+
 # MPD's audio output. Shared: into the dmix at its exact rate/format, MPD's
 # soxr resamples everything else once. Exclusive: the hw device at the track's
 # own rate; only the bit depth is adapted (MPD pads/converts to the card's format).
@@ -285,7 +320,7 @@ render_all() {     # card -> every generated file, with headers (for render and 
     local card="$1" fmt rate dmixrate
     read -r fmt rate < <(effective_for "$card")
     dmixrate="$rate"; [ "$rate" = native ] && dmixrate=48000
-    echo "### $ASOUND_CONF"; conf_for "$card" "$fmt" "$dmixrate"
+    echo "### $ASOUND_CONF"; asound_conf_for "$card" "$fmt" "$dmixrate"
     echo "### $MPD_CONF"; mpd_conf_for "$card" "$fmt" "$dmixrate"
     echo "### $PULSE_DAEMON_CONF"; pulse_conf_for "$card" "$fmt" "$dmixrate"
     echo "### $PULSE_SINK_PA"; pulse_sink_for "$card" "$fmt" "$dmixrate"
@@ -299,7 +334,7 @@ render_all() {     # card -> every generated file, with headers (for render and 
 marker_for() {
     local dmixrate="$4"; [ "$dmixrate" = native ] && dmixrate=48000
     printf 'CARD=%s\nHW=%s\nMODE=%s\nRATE=%s\nFORMAT=%s\nCONF=%s\n' "$1" "$2" "$AUDIO_MODE" "$4" "$3" \
-        "$( { conf_for "$2" "$3" "$dmixrate"; mpd_conf_for "$2" "$3" "$dmixrate"; pulse_conf_for "$2" "$3" "$dmixrate"
+        "$( { asound_conf_for "$2" "$3" "$dmixrate"; mpd_conf_for "$2" "$3" "$dmixrate"; pulse_conf_for "$2" "$3" "$dmixrate"
               pulse_sink_for "$2" "$3" "$dmixrate"; } | cksum | cut -d' ' -f1)"
 }
 
@@ -331,6 +366,8 @@ esac
 exec 9>/run/streamer-audio.lock || exit 0
 
 flock -x 9
+# "reload" (EQ bypass or engine switched): forget the marker so the players restart.
+[ "$ACTION" = reload ] && rm -f "$marker_file"
 logger -t streamer-audio "event: action=$ACTION card=${CARD:-none} mode=$AUDIO_MODE rate=$AUDIO_RATE"
 target="$(pick_card)"
 fb="$(first_card)"
@@ -339,7 +376,7 @@ want_marker=""
 if [ -n "$hw" ]; then
     read -r fmt rate < <(effective_for "$hw")
     dmixrate="$rate"; [ "$rate" = native ] && dmixrate=48000
-    if update_file "$ASOUND_CONF" "$(conf_for "$hw" "$fmt" "$dmixrate")"; then
+    if update_file "$ASOUND_CONF" "$(asound_conf_for "$hw" "$fmt" "$dmixrate")"; then
         logger -t streamer-audio "asound.conf: ${target:-onboard} $AUDIO_MODE $fmt $rate"
     fi
     update_file "$MPD_CONF" "$(mpd_conf_for "$hw" "$fmt" "$dmixrate")" || true
@@ -398,6 +435,8 @@ if [ "$hw2" = "$hw" ] && [ "$marker" != "$want_marker" ]; then
     done
     systemctl stop mpd soloist streamer-pulseaudio 2>/dev/null || true
     if [ ${#running[@]} -gt 0 ]; then systemctl start "${running[@]}" 2>/dev/null || true; fi
+    # The "EQ Preamp" softvol control is per card and starts at 0 dB: set it again.
+    systemctl start --no-block streamer-eq-restore.service 2>/dev/null || true
     printf '%s\n' "$want_marker" > "$marker_file"
 fi
 flock -u 9
