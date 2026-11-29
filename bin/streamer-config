@@ -5,6 +5,7 @@
   streamer-config info             JSON: addresses, URL, setup PIN, hotspot (used by the display menu)
   streamer-config audio-list       JSON list of sound cards
   streamer-config audio-set <id|auto>
+  streamer-config audio-quality <shared|exclusive> [rate]   e.g. audio-quality shared 96000
   streamer-config flip-toggle      flip the display by 180 degrees (restarts the display)
   streamer-config hotspot on|off
   streamer-config pin [new]        print the setup PIN / generate a new one
@@ -60,6 +61,17 @@ HOTSPOT_CONF = Path('/run/streamer-hostapd.conf')
 HOTSPOT_UNIT = 'streamer-hotspot'
 HOTSPOT_IP = '192.168.4.1'
 AUDIO_SCRIPT = '/usr/local/bin/streamer-audio-default.sh'
+AUDIO_MARKER = Path(os.environ.get('STREAMER_AUDIO_MARKER', '/run/streamer-audio-active'))
+AUDIO_MODES = ('shared', 'exclusive')
+AUDIO_RATES = (44100, 48000, 88200, 96000, 176400, 192000)
+REPO_DIR = Path(__file__).resolve().parent.parent
+if DRY and not Path(AUDIO_SCRIPT).exists():
+    # Development machine: the repo's script against the test fixtures.
+    AUDIO_SCRIPT = str(REPO_DIR / 'bin' / 'streamer-audio-default.sh')
+    if not Path('/proc/asound/cards').exists():
+        os.environ.setdefault('STREAMER_SND_PROC', str(REPO_DIR / 'tests' / 'fixtures' / 'snd' / 'proc'))
+        os.environ.setdefault('STREAMER_SND_SYS', str(REPO_DIR / 'tests' / 'fixtures' / 'snd' / 'sys'))
+    os.environ.setdefault('STREAMER_NO_CACHE', '1')
 
 SERVICES = ['mpd', 'soloist', 'music-display', 'streamer-ir', 'streamer-pulseaudio',
             'streamer-soloist-event', 'avahi-daemon', 'streamer-config']
@@ -584,7 +596,7 @@ def write_audio_default(key, value):
 
 
 def audio_cards():
-    if DRY and not Path('/proc/asound/cards').exists():
+    if DRY and (not Path('/proc/asound/cards').exists() or os.environ.get('STREAMER_SND_PROC')):
         text = (' 0 [Codec          ]: H3_Audio_Codec - H3 Audio Codec\n'
                 ' 1 [audio          ]: USB-Audio - SMSL usb audio\n'
                 ' 2 [sun9ihdmi      ]: sun9i-hdmi - sun9i-hdmi\n')
@@ -608,12 +620,64 @@ def readlink(p):
         return ''
 
 
+def audio_marker():
+    """What the players were last started for (KEY=value lines written by the audio script)."""
+    out = {}
+    try:
+        for line in AUDIO_MARKER.read_text().splitlines():
+            k, _, v = line.partition('=')
+            if v:
+                out[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return out
+
+
 def audio_current():
+    hw = audio_marker().get('HW', '')
+    if hw.isdigit():
+        return int(hw)
     try:
         m = re.search(r'hw:(\d+)', Path('/etc/asound.conf').read_text())
         return int(m.group(1)) if m else None
     except OSError:
-        return None
+        pass
+    if DRY:
+        usb = [c['num'] for c in audio_cards() if c['usb']]
+        return usb[0] if usb else None
+    return None
+
+
+def audio_script(*args):
+    """Read-only helper modes of streamer-audio-default.sh (caps, effective, mixer)."""
+    rc, out = sh(['bash', AUDIO_SCRIPT, *map(str, args)], timeout=10)
+    return out if rc == 0 else ''
+
+
+def card_caps(num):
+    """{format: [rates]} the card can play (stereo), as detected by the audio script."""
+    caps = {}
+    for line in audio_script('caps', num).splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and all(p.isdigit() for p in parts[1:]):
+            caps[parts[0]] = sorted(int(p) for p in parts[1:])
+    return caps
+
+
+def fmt_rate(rate):
+    """96000 -> '96', 44100 -> '44.1'"""
+    try:
+        r = int(rate) / 1000
+    except (TypeError, ValueError):
+        return str(rate)
+    return f'{r:g}'
+
+
+def describe_quality(mode, fmt, rate):
+    bits = {'S16_LE': 16, 'S24_LE': 24, 'S24_3LE': 24, 'S32_LE': 32}.get(fmt, '?')
+    if mode == 'exclusive':
+        return f'bit-perfect, native rate, {bits}-bit'
+    return f'shared, {fmt_rate(rate)} kHz / {bits}-bit'
 
 
 def audio_state():
@@ -623,7 +687,30 @@ def audio_state():
     cur = audio_current()
     for c in cards:
         c['active'] = (c['num'] == cur)
-    return {'cards': cards, 'choice': chosen or 'auto', 'pcm_volume': int(d.get('PCM_VOLUME', 60) or 60)}
+    mode = d.get('AUDIO_MODE', 'shared')
+    mode = mode if mode in AUDIO_MODES else 'shared'
+    try:
+        rate = int(d.get('AUDIO_RATE', 96000) or 96000)
+    except ValueError:
+        rate = 96000
+    quality = {'mode': mode, 'rate': rate, 'mixer': d.get('AUDIO_MIXER', 'software') or 'software',
+               'rates': list(AUDIO_RATES), 'caps': {}, 'supported_rates': [], 'effective': None,
+               'running': None}
+    if cur is not None:
+        caps = card_caps(cur)
+        quality['caps'] = caps
+        quality['supported_rates'] = sorted({r for rs in caps.values() for r in rs})
+        eff = audio_script('effective', cur).split()
+        if len(eff) == 2:
+            quality['effective'] = {'format': eff[0], 'rate': eff[1],
+                                    'text': describe_quality(mode, eff[0], eff[1])}
+        quality['control'] = audio_script('mixer', cur).strip() or None
+    m = audio_marker()
+    if m.get('MODE'):
+        quality['running'] = {'mode': m['MODE'], 'rate': m.get('RATE'), 'format': m.get('FORMAT'),
+                              'text': describe_quality(m['MODE'], m.get('FORMAT'), m.get('RATE'))}
+    return {'cards': cards, 'choice': chosen or 'auto', 'pcm_volume': int(d.get('PCM_VOLUME', 60) or 60),
+            'quality': quality}
 
 
 def audio_set(choice, pcm_volume=None):
@@ -645,6 +732,37 @@ def audio_set(choice, pcm_volume=None):
            '. The players restart in a few seconds.'
 
 
+def audio_set_quality(mode, rate=None, mixer=None):
+    """Shared mode at a fixed rate, or exclusive (bit-perfect). The audio script
+    clamps the rate to the active card and restarts the players."""
+    if mode not in AUDIO_MODES:
+        raise UserError('Unknown audio mode (shared or exclusive).')
+    if rate is not None and rate != '':
+        try:
+            rate = int(rate)
+        except (TypeError, ValueError):
+            raise UserError('The sample rate must be a number in Hz.')
+        if rate not in AUDIO_RATES:
+            raise UserError('Pick one of ' + ', '.join(fmt_rate(r) for r in AUDIO_RATES) + ' kHz.')
+        write_audio_default('AUDIO_RATE', rate)
+    else:
+        rate = None
+    if mixer is not None and mixer != '':
+        if mixer not in ('software', 'hardware'):
+            raise UserError('The volume control is software or hardware.')
+        write_audio_default('AUDIO_MIXER', mixer)
+    write_audio_default('AUDIO_MODE', mode)
+    subprocess_detached([AUDIO_SCRIPT, 'scan'])
+    msg = 'Bit-perfect (exclusive) mode set.' if mode == 'exclusive' else \
+        f'Shared mode at {fmt_rate(rate or audio_state()["quality"]["rate"])} kHz set.'
+    cur = audio_current()
+    if cur is not None and not DRY:
+        eff = audio_script('effective', cur).split()
+        if len(eff) == 2 and mode == 'shared' and rate and eff[1] != str(rate):
+            msg += f' The active card cannot do it; it runs at {fmt_rate(eff[1])} kHz instead.'
+    return msg + ' The players restart in a few seconds.'
+
+
 def subprocess_detached(args):
     if DRY:
         log('dry-run (detached): ' + ' '.join(args))
@@ -660,6 +778,9 @@ def audio_test(side='both'):
         rc, out = sh(['runuser', '-u', 'mpd', '--', 'speaker-test', '-D', 'default', '-t', 'wav',
                       '-c', '2', '-s', str(ch), '-l', '1'], timeout=20, mutate=True)
         if rc != 0:
+            if audio_marker().get('MODE') == 'exclusive' and 'busy' in out.lower():
+                raise UserError('In bit-perfect mode the DAC can only be used by one player: '
+                                'stop MPD and Spotify first, then play the test sound.')
             raise UserError('Test sound failed: ' + out[-200:])
     return 'Test sound played (' + side + ').'
 
@@ -1032,6 +1153,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 msg = 'Hotspot stopped; the normal network is restored.'
         elif route == 'audio':
             msg = audio_set(str(b.get('card', 'auto')), b.get('pcm_volume'))
+        elif route == 'audio/quality':
+            msg = audio_set_quality(str(b.get('mode', '')), b.get('rate'), b.get('mixer'))
         elif route == 'audio/test':
             msg = audio_test(str(b.get('side', 'both')))
         elif route == 'spotify/key':
@@ -1087,6 +1210,8 @@ def cli(argv):
             print(json.dumps(audio_state()))
         elif cmd == 'audio-set':
             print(audio_set(argv[1]))
+        elif cmd == 'audio-quality':
+            print(audio_set_quality(argv[1], argv[2] if len(argv) > 2 else None))
         elif cmd == 'flip-toggle':
             print(display_set(flip=not display_state()['flip']))
         elif cmd == 'hotspot':

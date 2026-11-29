@@ -139,6 +139,8 @@ CONFIG_PATH = Path('/etc/music-display/config.json')
 STATE_PATH = Path('/var/lib/music-display/spotify.json')
 CACHE_DIR = Path('/var/cache/music-display')
 SOLOIST_DATA_DIR = '/var/lib/soloist'   # same data dir as soloist.service / streamer-soloist-event
+AUDIO_MARKER = Path('/run/streamer-audio-active')   # mode/rate/format written by streamer-audio-default.sh
+SPOTIFY_FORMAT = '44.1/16'              # Soloist always delivers 44.1 kHz (Ogg Vorbis 320)
 WIDTH, HEIGHT = 480, 320
 FBIOGET_VSCREENINFO = 0x4600
 FBIOGET_FSCREENINFO = 0x4602
@@ -332,6 +334,57 @@ def mpd_pairs(lines):
     return result
 
 
+def khz(rate):
+    """96000 -> '96', 44100 -> '44.1'"""
+    try:
+        return f'{int(rate) / 1000:g}'
+    except (TypeError, ValueError):
+        return ''
+
+
+def format_label(file_name, audio):
+    """Header label for an MPD track: 'FLAC 96/24' from the file name and MPD's
+    status 'audio' (the decoder's format, 'rate:bits:channels'; bits is 'f' for
+    lossy codecs, which decode to float; DSD shows as 'dsd64:2')."""
+    ext = Path(file_name or '').suffix.lstrip('.').upper()
+    codec = {'M4A': 'AAC', 'OGA': 'OGG', 'AIF': 'AIFF', 'DSF': 'DSD', 'DFF': 'DSD'}.get(ext, ext)
+    if '://' in (file_name or ''):
+        codec = 'STREAM'
+    parts = str(audio or '').split(':')
+    fmt = ''
+    if parts and parts[0].lower().startswith('dsd'):
+        fmt = parts[0].upper()
+        if codec == 'DSD':
+            codec = ''
+    elif len(parts) >= 2 and parts[0].isdigit():
+        fmt = khz(parts[0]) + ('/' + parts[1] if parts[1].isdigit() else '')
+    return ' '.join(x for x in (codec[:6], fmt) if x)
+
+
+def audio_output():
+    """{'MODE': 'shared', 'RATE': '96000', ...} from the audio script's marker file."""
+    out = {}
+    try:
+        for line in AUDIO_MARKER.read_text().splitlines():
+            key, _, value = line.partition('=')
+            out[key.strip()] = value.strip()
+    except OSError:
+        pass
+    return out
+
+
+def output_suffix(audio):
+    """In shared mode everything is converted to the dmix rate: show ' > 96k'
+    when the content rate differs. Exclusive (bit-perfect) mode: nothing."""
+    out = audio_output()
+    if out.get('MODE') != 'shared' or not out.get('RATE', '').isdigit():
+        return ''
+    src = str(audio or '').split(':')[0]
+    if src == out['RATE']:
+        return ''
+    return ' > ' + khz(out['RATE']) + 'k'
+
+
 def mpd_snapshot(cfg):
     sock, reader = mpd_open(cfg)
     try:
@@ -355,7 +408,12 @@ def mpd_snapshot(cfg):
     artist = ', '.join(song.get('Artist', []) or song.get('AlbumArtist', []))
     album = get(song, 'Album')
     key = file_name or get(song, 'Id') or f'{title}|{artist}|{album}'
+    audio = get(status, 'audio')
+    fmt = format_label(file_name, audio) if state in ('play', 'pause') else ''
+    if fmt:
+        fmt += output_suffix(audio)
     return {
+        'format': fmt,
         'source': 'MPD', 'state': state, 'title': title or 'Unknown track',
         'artist': artist, 'album': album, 'duration': max(0.0, duration),
         'position': max(0.0, elapsed), 'file': file_name, 'track_key': 'mpd:' + key,
@@ -429,6 +487,8 @@ def read_spotify_state(path):
         state.setdefault('position', 0)
         state.setdefault('duration', 0)
         state.setdefault('art_urls', [])
+        if state.get('state') in ('play', 'pause'):
+            state.setdefault('format', SPOTIFY_FORMAT + output_suffix('44100'))
         state['track_key'] = 'spotify:' + str(state.get('track_id') or (
             state.get('title', '') + '|' + state.get('artist', '') + '|' + state.get('album', '')
         ))
@@ -1045,6 +1105,10 @@ def render(snapshot, art, now):
     source_w = d.textbbox((0, 0), source, font=f_small)[2]
     d.rounded_rectangle((WIDTH - source_w - 34, 11, WIDTH - 14, 32), radius=9, fill='#182634')
     d.text((WIDTH - source_w - 24, 16), source, font=f_small, fill='#91A8BA')
+    fmt = str(snapshot.get('format') or '')[:22]    # e.g. "FLAC 96/24 > 192k", left of the source pill
+    if fmt:
+        fmt_w = d.textbbox((0, 0), fmt, font=f_small)[2]
+        d.text((max(176, WIDTH - source_w - 42 - fmt_w), 16), fmt, font=f_small, fill='#68D4B0')
 
     # Album artwork
     artwork = art.copy() if art is not None else placeholder_art(190)
@@ -1259,7 +1323,7 @@ def main():
             touch_state['visible'] = True
             position_bucket = int(float(snapshot.get('position') or 0)) if state == 'play' else None
             render_key = (
-                snapshot.get('track_key'), state, snapshot.get('source'),
+                snapshot.get('track_key'), state, snapshot.get('source'), snapshot.get('format'),
                 snapshot.get('title'), snapshot.get('artist'), snapshot.get('album'),
                 bool(art), position_bucket,
             )

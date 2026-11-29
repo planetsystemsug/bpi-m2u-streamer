@@ -59,7 +59,7 @@
 
 ```
  Spotify app ──LAN──▶ Soloist ──▶ PulseAudio (system mode) ─┐
-                         │                                   ├─▶ ALSA "dmixer" (dmix, 44.1 kHz) ─▶ USB amp
+                         │                                   ├─▶ ALSA "dmixer" (dmix, AUDIO_RATE, S32) ─▶ USB DAC
  MPD client ──:6600─▶ MPD ───────────────────────────────────┘        (onboard as fallback)
                          ▲
         streamer-soloist-event (polls Soloist every 2 s: pauses MPD while Spotify plays,
@@ -73,25 +73,42 @@ Two independent players share one ALSA card via `dmix`:
 
 ### Audio routing
 
-`streamer-audio-default.sh` keeps `/etc/asound.conf` pointing at the USB sound card when present and at onboard audio otherwise. It sets the card's PCM volume to `PCM_VOLUME` percent (default 60, from `/etc/default/streamer-audio`) on activation.
+`streamer-audio-default.sh` keeps `/etc/asound.conf` pointing at the USB sound card when present and at onboard audio otherwise. It sets the card's volume control to `PCM_VOLUME` percent (default 60, from `/etc/default/streamer-audio`) on activation. The control is detected at runtime (`PCM`, `Master`, `Speaker`, `Headphone`, `Digital`, else the first control with playback volume; `PCM_CONTROL` overrides it), because many USB DACs do not call it `PCM`.
+
+Besides `/etc/asound.conf` the script generates every player config that depends on the audio mode, rate and format (see [Sound quality](#sound-quality)): MPD's audio output in `/etc/mpd_local.conf` (included by `/etc/mpd.conf`), PulseAudio's sample spec in `/etc/pulse/daemon.conf.d/streamer.conf` and its sink in `/etc/pulse/streamer-sink.pa` (included by `system.pa`). Read-only helper modes show what it would do: `streamer-audio-default.sh caps <cardnum>` (formats and rates the card supports), `effective <cardnum>` (the clamped format and rate), `mixer <cardnum>` (the volume control) and `render <cardnum>` (every generated file, nothing written).
 
 udev fires one event per sound subdevice in no guaranteed order. The card event can arrive long before the driver has registered its PCM devices, and before udev fixes `/dev/snd` permissions from root:root 600 to root:audio 660. So every event recomputes the desired default from what is actually present:
 
 - `/etc/asound.conf` is rewritten only when the result changes.
-- `streamer-pulseaudio`, `mpd` and `soloist` are restarted once, after the *mpd user* can really play a few frames on the target card (a marker file in `/run` prevents repeat restarts). Players hold open audio handles, which is why the restart is needed.
+- `streamer-pulseaudio`, `mpd` and `soloist` are restarted once, after the *mpd user* can really use the target card (shared mode: play a few frames into the new dmix; exclusive mode: the device nodes are accessible). They are all stopped first and then started again, so no player keeps the old dmix or the card open. The marker file `/run/streamer-audio-active` records card, mode, rate and format (`KEY=value` lines; the display and the web UI read it), so changing any of them restarts the players once.
 - The lock is held only for the short read/write sections, never while waiting for the device, so parallel udev workers do not queue up at boot.
 - A oneshot service runs the same logic in `scan` mode at boot (covers "amp already connected at power-on"). MPD is ordered after it via a drop-in so it never opens a stale default.
 
-`dmixer` is a `dmix` soft-mixer (group-shared, `ipc_perm 0660`, so MPD and PulseAudio can both attach), so both players can hold the card open at once. Without it the second player fails with "Device or resource busy". Each card gets its own dmix `ipc_key`, so switching cards never collides with a shared-memory segment left by the previous card's players.
+`dmixer` is a `dmix` soft-mixer (group-shared, `ipc_perm 0660`, so MPD and PulseAudio can both attach), so both players can hold the card open at once. Without it the second player fails with "Device or resource busy". Each card, rate and format gets its own dmix `ipc_key`, so a change never joins a shared-memory segment left by the previous configuration's players. `streamer_hw` is the card's plain hw device, used by the players in exclusive mode.
 
 ### Sound quality
 
-The USB DAC (SMSL) is a USB 1.1 full-speed, adaptive device: **16-bit, 44.1 or 48 kHz only**. The path is built so the common cases are bit-transparent and everything else is converted once, with a high-quality resampler:
+Two modes, chosen in the web UI (Audio tab, *Sound quality*) or with `streamer-config audio-quality shared <rate>` / `audio-quality exclusive`. They are stored as `AUDIO_MODE` and `AUDIO_RATE` in `/etc/default/streamer-audio`. Everything is **DAC-neutral**: the formats and rates the active card supports are read at runtime (`/proc/asound/cardN/stream0` for USB cards, `aplay --dump-hw-params` otherwise, cached in `/var/lib/streamer/audio-caps/` for cards that are busy), and the choice is clamped to them. The rate is the requested one if the card has it, else the highest it has below it; the format is the best one at that rate, in the order S32_LE, S24_LE, S24_3LE, S16_LE. Real content is at most 24 bit; the 32-bit container keeps software volume (and the equalizer) at full resolution.
 
-- dmix runs at **44.1 kHz / S16_LE**, native for CD material and Spotify. A single 44.1 kHz/16-bit stream passes through unchanged.
-- Higher rates or depths (e.g. 88.2 kHz/24-bit FLAC) are converted once by MPD's `soxr` "very high" resampler and dithered to 16 bit. About 8% CPU on the A7 at 88.2 kHz.
-- Spotify (44.1 kHz) reaches the same dmix with no resampling; PulseAudio uses `soxr-vhq` should a client ever differ.
-- The DAC's hardware `PCM` control is a fixed reference level: the audio script sets it to `PCM_VOLUME` (60% by default) when a card is activated. MPD uses a *software* mixer (`mixer_type "software"`), set to 85%, which sounds equal in loudness to Spotify at 100%. MPD keeps the value in its state file, so on a fresh install run `mpc volume 85` once so that it can be set below Spotify, which plays at 100% and is otherwise quieter than normally mastered music; the attenuation costs less than one bit at 16 bit (MPD dithers). The DAC reports its PCM range as 0 to +16 dB, so high settings may clip digitally; keep it moderate and set loudness on the amplifier. Re-check this value when the DAC or amplifier changes.
+**Shared, fixed rate** (`AUDIO_MODE=shared`, default; recommended):
+
+- dmix runs at `AUDIO_RATE` (default **96 kHz**; 44.1, 48, 88.2, 96, 176.4 or 192 kHz) in the card's best format, S32_LE on typical USB hi-res DACs.
+- MPD writes into it at exactly that rate and format (`format "<rate>:32:2"`). Content at that rate passes through unchanged (only padded from 24 to 32 bit); everything else is converted once by MPD's `soxr` "very high" resampler.
+- PulseAudio uses the same sample spec, so its sink never converts; Spotify (44.1 kHz) is resampled once with `soxr-vhq`.
+- All players can play at the same time and switching is seamless. Not bit-perfect when the content rate differs from the dmix rate (inaudible with soxr VHQ, but it costs CPU; 192 kHz costs the most).
+
+**Bit-perfect, native rate** (`AUDIO_MODE=exclusive`):
+
+- No dmix: MPD and PulseAudio open the card's hw device (`streamer_hw`) directly. MPD follows each track's rate (`format "*:32:2"`, `auto_resample "no"`, `auto_format "yes"`: only the bit depth is adapted to the card). PulseAudio starts at 44.1 kHz with `avoid-resampling = yes`, so Spotify reaches the DAC untouched, and suspends the sink 1 s after Spotify goes idle (`module-suspend-on-idle timeout=1`), so MPD can open the card.
+- Only one player can hold the card. `streamer-soloist-event` hands it over: when Spotify starts it **stops** MPD (a paused MPD keeps the device open), remembers song and position and asks PulseAudio to retry the card; when the Spotify session ends it waits until the card is free and resumes MPD at the saved position. When MPD is started while PulseAudio holds the card, MPD fails with "Device or resource busy"; the watcher sees that error, pauses Spotify, waits for the card and starts MPD again. Expect a gap of about a second at each hand-over.
+- Volume: MPD's software volume by default (harmless at 32 bit, but not bit-identical below 100 %). `AUDIO_MIXER=hardware` uses the DAC's own volume control instead (detected at runtime; MPD's 85 % start volume from `20-volume.conf` then applies to the DAC). No equalizer in this mode.
+- The left/right test sound in the web UI only works while no player holds the card.
+
+The display header shows the format of what is playing: e.g. `FLAC 96/24` (MPD's decoder format), `44.1/16` for Spotify, and in shared mode the dmix rate when the content is converted (`FLAC 44.1/16 > 96k`).
+
+The DAC's volume control is a fixed reference level: the audio script sets it to `PCM_VOLUME` (60% by default) when a card is activated. MPD uses a *software* mixer (`mixer_type "software"`), set to 85%, which sounds equal in loudness to Spotify at 100%. MPD keeps the value in its state file, so on a fresh install run `mpc volume 85` once so that it can be set below Spotify, which plays at 100% and is otherwise quieter than normally mastered music. Some DACs report their control as 0 to +16 dB, so high settings may clip digitally; keep it moderate and set loudness on the amplifier. Re-check this value when the DAC or amplifier changes.
+
+Not yet measured on hardware (needs the test box): CPU of soxr VHQ at 96/192 kHz in PulseAudio and MPD at the same time, USB stability at 192 kHz/S32, and the exclusive hand-over in every direction. See `docs/plans/hires-audio.md`.
 
 ### Spotify vs. MPD: last one started wins
 
@@ -105,18 +122,18 @@ Soloist builds expire 90 days after their build date (exit code 10). `streamer-s
 
 | Path | Deployed to | Purpose |
 |---|---|---|
-| `pulse/system.pa` | `/etc/pulse/system.pa` | PulseAudio system-mode config: one ALSA sink (`soloist-sink`) on the `dmixer` PCM (44.1 kHz S16), plus a local unix socket with anonymous auth |
-| `pulse/daemon.conf` | `/etc/pulse/daemon.conf` | 44.1 kHz default rate, `soxr-vhq` resampler for any client that is not 44.1 kHz |
+| `pulse/system.pa` | `/etc/pulse/system.pa` | PulseAudio system-mode config: one ALSA sink (`soloist-sink`) from the generated `/etc/pulse/streamer-sink.pa` (shared: `dmixer` at its rate/format; exclusive: `streamer_hw` with suspend-on-idle), plus a local unix socket with anonymous auth |
+| `pulse/daemon.conf` | `/etc/pulse/daemon.conf` | `soxr-vhq` resampler; sample format/rate come from the generated `/etc/pulse/daemon.conf.d/streamer.conf` |
 | `systemd/streamer-pulseaudio.service` | `/etc/systemd/system/` | Runs PulseAudio in system mode (root, group audio) after the audio-default scan; restarted on card switch |
 | `systemd/soloist.service` | `/etc/systemd/system/` | Runs Soloist as user `soloist`, name "BPi-M2U-Streamer", data dir `/var/lib/soloist`, 1 GB cache, initial volume 100% (brings Spotify closer to MPD in loudness), WebSocket API on 127.0.0.1:8934; clears the MPD-paused flag on start |
-| `bin/streamer-soloist-event`<br>`systemd/streamer-soloist-event.service` | `/usr/local/bin/`<br>`/etc/systemd/system/` | Spotify priority (pause/resume MPD) and display state file `/var/lib/music-display/spotify.json` |
+| `bin/streamer-soloist-event`<br>`systemd/streamer-soloist-event.service` | `/usr/local/bin/`<br>`/etc/systemd/system/` | Spotify priority (pause/resume MPD; in exclusive mode stop/resume at the saved position and hand the DAC over) and display state file `/var/lib/music-display/spotify.json` |
 | `bin/streamer-soloist-mdns`<br>`systemd/soloist.service.d/10-mdns-lan.conf` | `/usr/local/bin/`<br>`/etc/systemd/system/soloist.service.d/` | Publishes Soloist's Spotify Connect service via avahi with the LAN addresses (Soloist itself advertises the WireGuard address, so phones could not find it for pairing); rewritten on every Soloist start |
 | `bin/streamer-soloist-update.sh`<br>`systemd/streamer-soloist-update.{service,timer}` | `/usr/local/bin/`<br>`/etc/systemd/system/` | Weekly Soloist re-download from soloist-builds.spotifycdn.com |
-| `default/streamer-audio` | `/etc/default/streamer-audio` | `PCM_VOLUME` (DAC volume applied on card activation, default 60), `AUDIO_CARD` (force one card by id; empty = USB first) |
-| `bin/streamer-audio-default.sh` | `/usr/local/bin/` | Event-driven (`add <card>` / `remove` / `scan` all do the same): recompute the default card, update `/etc/asound.conf`, restart players once the target is openable |
+| `default/streamer-audio` | `/etc/default/streamer-audio` | `PCM_VOLUME` (DAC volume applied on card activation, default 60), `PCM_CONTROL` (empty = detect), `AUDIO_CARD` (force one card by id; empty = USB first), `AUDIO_MODE` (`shared` / `exclusive`), `AUDIO_RATE` (shared mode, default 96000), `AUDIO_MIXER` (exclusive mode, `software` / `hardware`) |
+| `bin/streamer-audio-default.sh` | `/usr/local/bin/` | Event-driven (`add <card>` / `remove` / `scan` all do the same): recompute the default card, detect its formats/rates, update `/etc/asound.conf`, `/etc/mpd_local.conf` and the PulseAudio sample spec and sink, restart players once the target is usable. Read-only modes `caps`, `effective`, `mixer`, `render` |
 | `systemd/streamer-audio-default.service` | `/etc/systemd/system/` | Oneshot at boot, runs the script in `scan` mode after `sound.target` |
 | `udev/99-usb-audio.rules` | `/etc/udev/rules.d/` | Runs the script on sound-card add/remove events |
-| `mpd/mpd.conf` | `/etc/mpd.conf` | Music dir `/mnt/music_library`, bound to 0.0.0.0, `soxr` resampler (very high), ALSA output on `dmixer` fixed at 44100:16:2 with MPD software volume |
+| `mpd/mpd.conf` | `/etc/mpd.conf` | Music dir `/mnt/music_library`, bound to 0.0.0.0; includes the generated `/etc/mpd_local.conf` (`soxr` resampler, ALSA output: shared = `dmixer` at `AUDIO_RATE`, exclusive = `streamer_hw` at the track's rate) |
 | `systemd/mnt-music-library.mount.d/10-rescan.conf` | `/etc/systemd/system/mnt-music-library.mount.d/` | Runs `mpc update` after every mount of the music library |
 | `systemd/mpd.service.d/10-after-audio-default.conf` | `/etc/systemd/system/mpd.service.d/` | Orders MPD after the audio-default scan |
 | `systemd/mpd.service.d/20-volume.conf` | `/etc/systemd/system/mpd.service.d/` | Sets MPD's software volume to 85% on every start (MPD only saves it on a clean shutdown, so it came back at 100% after a power-off) |
@@ -129,6 +146,8 @@ Soloist builds expire 90 days after their build date (exit code 10). `streamer-s
 | `deploy/deploy_music_display.sh` | run on the box | Installs the now-playing display: Pillow framebuffer app, C RGB565 converter, config, systemd unit, cursor-blink drop-in. Backs up the old install and rolls back if the service does not stay up |
 | `deploy/install_bootsplash.sh` | run on the box after the display is deployed | Quiet boot (serial console only), boot splash and its systemd service |
 | `deploy/tag_from_folders.py` | run on the box | Tags audio files with artist/album from `<Artist>/<Album>/file` folders |
+| `tests/run.sh`<br>`tests/fixtures/snd/` | not deployed | Local checks: shell syntax and shellcheck, fixture tests for capability detection, clamping and the generated configs (`test_audio_default.sh`), the exclusive-mode hand-over, the display format label and `streamer-config` in dry-run mode (`test_hires_python.py`). Runs on any Linux machine; nothing touches the system |
+| `docs/plans/` | not deployed | Feature plans with their status |
 | `docs/img/` | not deployed | README images (boot splash, logo), rendered from the same drawing code the box uses |
 
 ## Installation (fresh box)
@@ -184,7 +203,7 @@ install -Dm644 systemd/soloist.service.d/10-mdns-lan.conf \
 install -d -o soloist -g audio /var/lib/streamer
 cp pulse/system.pa pulse/daemon.conf /etc/pulse/
 cp mpd/mpd.conf /etc/mpd.conf
-cp default/streamer-audio /etc/default/streamer-audio
+[ -e /etc/default/streamer-audio ] || cp default/streamer-audio /etc/default/streamer-audio
 cp systemd/*.service systemd/*.timer /etc/systemd/system/
 install -Dm644 systemd/mnt-music-library.mount.d/10-rescan.conf \
     /etc/systemd/system/mnt-music-library.mount.d/10-rescan.conf
@@ -192,6 +211,8 @@ install -Dm644 systemd/mpd.service.d/10-after-audio-default.conf \
     /etc/systemd/system/mpd.service.d/10-after-audio-default.conf
 cp udev/99-usb-audio.rules /etc/udev/rules.d/
 systemctl daemon-reload
+# generates /etc/asound.conf, /etc/mpd_local.conf and the PulseAudio sample spec/sink
+/usr/local/bin/streamer-audio-default.sh scan
 systemctl enable --now mpd avahi-daemon streamer-audio-default \
     streamer-pulseaudio streamer-soloist-event streamer-soloist-update.timer streamer-ir streamer-config
 
@@ -271,13 +292,13 @@ Open the printed URL that contains the box's LAN address in a browser on the sam
 |---|---|
 | Status | Interfaces and addresses, service states |
 | Network | Scan and join Wi-Fi (saved networks, forget), DHCP or fixed address for Wi-Fi and Ethernet, setup hotspot on/off |
-| Audio | Output card (automatic = USB first, or one card forced), DAC volume, left/right test sound |
+| Audio | Output card (automatic = USB first, or one card forced), DAC volume, left/right test sound; sound quality: shared mode with its rate (rates the DAC cannot do are marked) or bit-perfect mode with its volume control, plus what is running now |
 | Spotify | Store the Soloist API key (starts the service), rename the Connect device |
 | Display | Rotate the picture 180° (the touch panel follows), idle animation time |
 | Remote | Keys seen by the IR receiver, map them to actions (so a new remote can be set up from the browser) |
 | System | Host name, time zone, library rescan, Soloist update, restart a service and read its log, reboot, power off |
 
-How it changes things: Wi-Fi and fixed addresses go to `/etc/netplan/50-streamer.yaml` (mode 600, validated with `netplan generate` before `netplan apply`; the system's own netplan files are never edited). The audio choice is `AUDIO_CARD` in `/etc/default/streamer-audio`, read by `streamer-audio-default.sh`. The Spotify name is `SOLOIST_NAME` in `/etc/default/streamer-soloist`. Display flip is `flip` in `/etc/music-display/config.json`.
+How it changes things: Wi-Fi and fixed addresses go to `/etc/netplan/50-streamer.yaml` (mode 600, validated with `netplan generate` before `netplan apply`; the system's own netplan files are never edited). The audio choice is `AUDIO_CARD`, the sound quality `AUDIO_MODE`, `AUDIO_RATE` and `AUDIO_MIXER`, all in `/etc/default/streamer-audio`, read by `streamer-audio-default.sh`. The Spotify name is `SOLOIST_NAME` in `/etc/default/streamer-soloist`. Display flip is `flip` in `/etc/music-display/config.json`.
 
 **Setup hotspot.** If the box has no usable address for 90 s (no Wi-Fi saved, wrong password, no cable) and `hostapd` is installed, it opens the Wi-Fi network `BPi-M2U-Setup` (WPA2, random password shown on the display) with the page at `http://192.168.4.1`; systemd-networkd's built-in DHCP server hands out addresses. The hotspot closes when Wi-Fi settings are saved; after 10 minutes without use it is dropped to retry the normal network. It can be started by hand (Network tab or display menu) and disabled with `"auto_hotspot": false` in `/etc/streamer-config.json`. Whether the Wi-Fi chip can run as an access point is not verified on this hardware.
 
@@ -388,6 +409,8 @@ A clean shutdown is still available: a short press of the board's power button (
 systemctl status mpd soloist streamer-pulseaudio streamer-soloist-event music-display
 journalctl -fu music-display            # display logs (idle start / resume messages)
 cat /etc/asound.conf                    # which card is the current default
+cat /run/streamer-audio-active          # card, mode, rate and format the players run with
+streamer-audio-default.sh caps 1        # formats/rates card 1 supports
 mpc status                              # MPD state
 soloist ctl now --json                  # Soloist state
 ```

@@ -1,0 +1,8 @@
+HW Params of device "hw:2":
+--------------------
+ACCESS:  MMAP_INTERLEAVED RW_INTERLEAVED
+FORMAT:  S16_LE
+SUBFORMAT:  STD
+CHANNELS: 2
+RATE: [44100 48000]
+--------------------

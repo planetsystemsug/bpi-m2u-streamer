@@ -1,0 +1,10 @@
+USB Audio DAC at usb-1c1b000.usb-2, full speed : USB Audio
+
+Playback:
+  Status: Stop
+  Interface 1
+    Altset 1
+    Format: S16_LE
+    Channels: 2
+    Endpoint: 0x02 (2 OUT) (ADAPTIVE)
+    Rates: 8000 - 48000 (continuous)

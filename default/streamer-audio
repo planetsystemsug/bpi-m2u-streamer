@@ -1,13 +1,33 @@
 # Settings for streamer-audio-default.sh (sourced by it).
 #
-# DAC PCM volume (percent) applied when the USB card is activated. Keep it
-# below 100: the DAC's PCM control is reported as 0..+16 dB, so high settings
+# DAC volume (percent) applied when the USB card is activated. Keep it
+# below 100: some DACs report their control as 0..+16 dB, so high settings
 # may add digital gain and clip. Set the loudness on the amplifier instead.
 # Re-check after changing the DAC/amplifier. MPD's volume slider still moves
 # it at runtime.
 PCM_VOLUME=60
 
+# Mixer control that PCM_VOLUME (and MPD's hardware mixer, see AUDIO_MIXER) uses.
+# Empty = detect: PCM, Master, Speaker, Headphone, Digital, else the first control
+# with playback volume ("streamer-audio-default.sh mixer <cardnum>" shows the pick).
+PCM_CONTROL=""
+
 # Force one sound card by its id (see /proc/asound/cards, e.g. AUDIO_CARD="audio"),
 # or leave empty: USB amplifier when plugged in, onboard audio otherwise.
 # The setup web UI and the display menu write this line.
 AUDIO_CARD=""
+
+# Audio mode (setup web UI, Audio tab):
+#   shared     all players mix into one dmix at a fixed rate (AUDIO_RATE), 32-bit
+#              where the card can; switching between Spotify and MPD is seamless.
+#   exclusive  bit-perfect: MPD and Spotify open the DAC directly at each track's
+#              own rate; only one plays at a time (hand-over takes about a second).
+AUDIO_MODE=shared
+
+# Shared mode only: the fixed dmix rate in Hz (44100, 48000, 88200, 96000,
+# 176400, 192000). Clamped to what the active card supports.
+AUDIO_RATE=96000
+
+# Exclusive mode only: "software" (MPD's volume, default) or "hardware" (the
+# DAC's own volume control, if it has one, so the data stays bit-identical).
+AUDIO_MIXER=software

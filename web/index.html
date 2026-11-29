@@ -32,7 +32,7 @@ section { display: none; } section.on { display: block; }
 label { display: block; margin: 10px 0 4px; font-size: 14px; color: var(--muted); }
 input, select { width: 100%; padding: 10px; font: inherit; color: var(--text); background: var(--bg);
                 border: 1px solid var(--line); border-radius: 8px; }
-input[type=checkbox] { width: auto; }
+input[type=checkbox], input[type=radio] { width: auto; flex: none; }
 button.act { background: var(--accent); color: var(--accent-text); border: 0; padding: 10px 16px;
              border-radius: 8px; font: inherit; font-weight: 600; cursor: pointer; margin: 10px 8px 0 0; }
 button.sec { background: none; color: var(--text); border: 1px solid var(--line); }
@@ -112,6 +112,29 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
     <button class="act sec" onclick="post('audio/test',{side:'both'})">Left, then right</button>
     <p class="muted">"Automatic" uses a USB amplifier when plugged in and the onboard output otherwise.
       Players restart for a few seconds when the output changes.</p>
+  </div>
+  <div class="card">
+    <h2>Sound quality</h2>
+    <div id="q-now"></div>
+    <label style="color:var(--text);display:flex;gap:10px;align-items:center">
+      <input type="radio" name="qmode" value="shared"> <span><b>Shared</b>, fixed rate (recommended)</span></label>
+    <p class="muted" style="margin:2px 0 6px 28px">Spotify and MPD mix into one stream at the rate below, 32-bit where the
+      DAC can. Switching sources is seamless and the equalizer works. Everything at another rate is converted once
+      with a very good resampler (not bit-perfect, but inaudible). Higher rates cost more CPU.</p>
+    <label style="color:var(--text);display:flex;gap:10px;align-items:center">
+      <input type="radio" name="qmode" value="exclusive"> <span><b>Bit-perfect</b>, native rate</span></label>
+    <p class="muted" style="margin:2px 0 6px 28px">Each track reaches the DAC unchanged at its own rate. Only one player
+      can use the DAC: switching between Spotify and MPD stops the other one and takes about a second. No equalizer.</p>
+    <div id="q-shared">
+      <label>Rate (shared mode)</label><select id="q-rate"></select>
+    </div>
+    <div id="q-excl">
+      <label>Volume control (bit-perfect mode)</label>
+      <select id="q-mixer"><option value="software">MPD software volume</option>
+        <option value="hardware">The DAC's own volume control (stays bit-identical)</option></select>
+    </div>
+    <button class="act" id="qualitySave">Apply</button>
+    <p class="muted" id="q-note"></p>
   </div>
 </section>
 
@@ -296,6 +319,7 @@ function render() {
                     c.usb ? pill('USB') : '', c.active ? pill('in use', 'ok') : '')));
   }
   $('a-vol').value = S.audio.pcm_volume;
+  renderQuality(S.audio.quality);
   // spotify
   const sp = S.spotify, st = $('sp-status'); st.textContent = '';
   st.append(row('Service', pill(sp.active ? 'running' : (sp.enabled ? 'stopped' : 'not set up'), sp.active ? 'ok' : 'bad')),
@@ -339,6 +363,41 @@ $('hsOn').onclick = () => confirm('The box leaves its Wi-Fi network and opens it
 $('audioSave').onclick = () => {
   const c = document.querySelector('input[name=card]:checked');
   post('audio', {card: c ? c.value : 'auto', pcm_volume: $('a-vol').value});
+};
+function khz(r) { return (r / 1000).toString() + ' kHz'; }
+function renderQuality(q) {
+  if (!q) return;
+  const now = $('q-now'); now.textContent = '';
+  if (q.running) now.append(row('Now playing through', pill(q.running.text, 'ok')));
+  if (q.effective && (!q.running || q.effective.text !== q.running.text))
+    now.append(row('After the next restart', pill(q.effective.text)));
+  for (const r of document.querySelectorAll('input[name=qmode]')) {
+    r.checked = r.value === q.mode; r.onchange = () => qualityVis();
+  }
+  const sel = $('q-rate'); sel.textContent = '';
+  const sup = q.supported_rates || [];
+  for (const r of q.rates) {
+    const ok = !sup.length || sup.includes(r);
+    sel.append(el('option', {value: r}, khz(r) + (r === 96000 ? ' (default)' : '') + (ok ? '' : ' (not supported by this DAC)')));
+  }
+  sel.value = q.rate;
+  $('q-mixer').value = q.mixer;
+  $('q-mixer').options[1].disabled = !q.control;
+  $('q-note').textContent = q.control ? 'DAC volume control: ' + q.control :
+    'This DAC has no volume control of its own; bit-perfect mode uses MPD\'s software volume.';
+  qualityVis();
+}
+function qualityVis() {
+  const m = document.querySelector('input[name=qmode]:checked');
+  $('q-shared').hidden = !m || m.value !== 'shared';
+  $('q-excl').hidden = !m || m.value !== 'exclusive';
+}
+$('qualitySave').onclick = () => {
+  const m = document.querySelector('input[name=qmode]:checked');
+  if (!m) return toast('Pick a mode.', true);
+  const body = {mode: m.value};
+  if (m.value === 'shared') body.rate = Number($('q-rate').value); else body.mixer = $('q-mixer').value;
+  post('audio/quality', body);
 };
 $('keySave').onclick = async () => { const j = await post('spotify/key', {key: $('sp-key').value}); if (j) $('sp-key').value = ''; };
 $('nameSave').onclick = () => post('spotify/name', {name: $('sp-name').value});

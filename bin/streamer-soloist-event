@@ -10,6 +10,11 @@ of seconds and:
    rewriting whenever anything changes so pause/stop states are reflected and
    the progress bar advances while playing.
 
+In the bit-perfect (exclusive) audio mode only one player can hold the DAC,
+so the hand-over is different (see Exclusive below): MPD is stopped instead of
+paused (a paused MPD keeps the device open), its position is remembered and
+restored, and MPD is (re)started only once the device is free again.
+
 Polling instead of consuming `soloist ctl trace` keeps this robust: a stalled
 or dropped event stream can no longer leave stale state behind, and every tick
 is an authoritative snapshot from the daemon (exit code 2 = connection failed,
@@ -17,6 +22,7 @@ is an authoritative snapshot from the daemon (exit code 2 = connection failed,
 """
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -26,6 +32,9 @@ DATA_DIR = '/var/lib/soloist'
 STATE_FILE = '/var/lib/music-display/spotify.json'
 FLAG = '/var/lib/streamer/mpd-paused-by-spotify'
 POLL_SECS = 2.0
+AUDIO_MARKER = '/run/streamer-audio-active'    # written by streamer-audio-default.sh
+PULSE_ENV = dict(os.environ, PULSE_SERVER='unix:/run/pulse/native')
+DEVICE_WAIT_SECS = 5.0
 
 cur = {
     'logged_in': False,
@@ -51,6 +60,140 @@ def mpc_playing():
         return '[playing]' in out
     except Exception:
         return False
+
+
+# --- exclusive (bit-perfect) mode -------------------------------------------------
+
+def audio_output():
+    """{'MODE': 'exclusive', 'HW': '1', ...} from the audio script's marker."""
+    out = {}
+    try:
+        with open(AUDIO_MARKER, encoding='utf-8') as f:
+            for line in f:
+                key, _, value = line.partition('=')
+                out[key.strip()] = value.strip()
+    except OSError:
+        pass
+    return out
+
+
+def exclusive():
+    return audio_output().get('MODE') == 'exclusive'
+
+
+def device_free(hw=None):
+    """True when no process has the card's playback device open."""
+    hw = hw if hw is not None else audio_output().get('HW', '')
+    if not str(hw).isdigit():
+        return True
+    try:
+        with open('/proc/asound/card%s/pcm0p/sub0/status' % hw, encoding='utf-8') as f:
+            return f.read().strip() == 'closed'
+    except OSError:
+        return True
+
+
+def wait_device_free(timeout=DEVICE_WAIT_SECS):
+    """Wait until the current holder has let go (PulseAudio suspends its sink
+    1 s after Spotify goes idle; MPD closes the device on stop)."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if device_free():
+            return True
+        time.sleep(0.2)
+    return device_free()
+
+
+def mpd_command(*cmds):
+    """Send MPD protocol commands; returns the key/value pairs of the replies."""
+    out = {}
+    try:
+        with socket.create_connection(('127.0.0.1', 6600), timeout=3) as sock:
+            f = sock.makefile('rw', encoding='utf-8', newline='\n')
+            f.readline()                                    # greeting
+            for cmd in cmds:
+                f.write(cmd + '\n')
+                f.flush()
+                for line in f:
+                    line = line.rstrip('\n')
+                    if line == 'OK' or line.startswith('ACK'):
+                        break
+                    key, _, value = line.partition(': ')
+                    out[key] = value
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def mpd_status():
+    return mpd_command('status')
+
+
+def is_device_error(err):
+    e = (err or '').lower()
+    return 'busy' in e or 'failed to open' in e
+
+
+def stop_mpd_for_spotify():
+    """Exclusive: free the DAC for Spotify. Remembers song and position so the
+    resume continues where it was. Returns True if MPD was playing."""
+    st = mpd_status()
+    state = st.get('state')
+    if state not in ('play', 'pause'):
+        return False
+    if state == 'play':
+        write_flag({'song': st.get('song', ''), 'elapsed': st.get('elapsed', '0')})
+    mpd_command('stop')
+    if wait_device_free():
+        # PulseAudio may have failed to open the busy card when Spotify
+        # started; make it try again now.
+        run_cmd_env(['pactl', 'suspend-sink', 'soloist-sink', '0'], PULSE_ENV)
+    return state == 'play'
+
+
+def start_mpd_when_free(resume=None):
+    """Exclusive: (re)start MPD once Spotify has released the DAC, at the saved
+    position if there is one."""
+    wait_device_free()
+    cmds = ['clearerror']
+    if resume and str(resume.get('song', '')).isdigit():
+        try:
+            pos = max(0.0, float(resume.get('elapsed') or 0))
+        except ValueError:
+            pos = 0.0
+        cmds.append('seek %s %.3f' % (resume['song'], pos))
+    else:
+        cmds.append('play')
+    mpd_command(*cmds)
+
+
+def write_flag(data=None):
+    os.makedirs(os.path.dirname(FLAG), exist_ok=True)
+    with open(FLAG, 'w', encoding='utf-8') as f:
+        if data:
+            json.dump(data, f)
+
+
+def read_flag():
+    try:
+        with open(FLAG, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def clear_flag():
+    try:
+        os.unlink(FLAG)
+    except FileNotFoundError:
+        pass
+
+
+def run_cmd_env(args, env):
+    try:
+        subprocess.run(args, capture_output=True, timeout=5, env=env)
+    except Exception:
+        pass
 
 
 def spotify_playing():
@@ -201,6 +344,39 @@ def write_if_changed(payload, force=False):
         return False
 
 
+def arbitrate_exclusive(now_playing, was_playing):
+    """Exclusive mode: one player at a time on the DAC."""
+    st = mpd_status()
+    if is_device_error(st.get('error')):
+        # MPD was started but could not open the DAC: the user wants MPD now.
+        # (Also covers the remote's source key, which starts MPD right after
+        # pausing Spotify, before PulseAudio has let go.) The error is cleared
+        # either way, so a later attempt shows up as a fresh error.
+        print('MPD could not open the DAC (%s); handing it over' % st.get('error'), flush=True)
+        if now_playing:
+            run_cmd(['soloist', 'ctl', '-D', DATA_DIR, 'pause'])
+        clear_flag()
+        start_mpd_when_free()
+        if mpd_status().get('error'):
+            print('MPD still cannot open the DAC; giving up until the next attempt', flush=True)
+            mpd_command('clearerror')
+        return
+    if now_playing and not was_playing:
+        stop_mpd_for_spotify()
+    elif now_playing and was_playing and st.get('state') == 'play':
+        # MPD got the device while Spotify plays (e.g. Spotify's stream was
+        # stalled): last one started wins, as in shared mode.
+        run_cmd(['soloist', 'ctl', '-D', DATA_DIR, 'pause'])
+        clear_flag()
+    elif not now_playing and os.path.exists(FLAG):
+        stopped = (not cur['logged_in']) or (not cur['is_active']) \
+            or cur['status'] == 'idle'
+        if stopped:
+            resume = read_flag()
+            clear_flag()
+            start_mpd_when_free(resume)
+
+
 def main():
     was_playing = False
     last_write = 0.0
@@ -208,7 +384,9 @@ def main():
         poll()
 
         now_playing = spotify_playing()
-        if now_playing and not was_playing:
+        if exclusive():
+            arbitrate_exclusive(now_playing, was_playing)
+        elif now_playing and not was_playing:
             if mpc_playing():
                 run_cmd(['mpc', 'pause'])
                 os.makedirs(os.path.dirname(FLAG), exist_ok=True)
