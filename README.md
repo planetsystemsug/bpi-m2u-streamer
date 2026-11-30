@@ -217,7 +217,7 @@ Run as root on the box, from a checkout of this repo.
 ```sh
 # packages
 apt-get install -y mpd mpc alsa-utils avahi-daemon python3-pil python3-qrcode pulseaudio \
-    hostapd iw python3-yaml libasound2-plugin-equal caps
+    hostapd iw python3-yaml libasound2-plugin-equal libasound2-plugins caps
 systemctl disable --now hostapd 2>/dev/null; systemctl mask hostapd   # only started on demand by streamer-config
 
 # Soloist (official arm32 build; streamer-soloist-update.timer keeps it fresh)
@@ -350,7 +350,7 @@ streamer-config lms-init        # stores the fixed player MAC (the player ID in 
 systemctl daemon-reload
 ```
 
-Then open the web UI, tab LMS: switch the player on and set the server (empty = autodiscovery; or `host` / `host:web-port`). The player name is the one shared with Spotify (`PLAYER_NAME` in `/etc/default/streamer-player`, web UI: System, Player name). Settings live in `/etc/default/squeezelite` and are passed by `streamer-squeezelite` as `-o streamer_out -n <name> -m <mac> -C 5` (bit-perfect mode: `-o streamer_hw -C 1`) plus `-s <server>` only when one is set. `-C 5` releases the DAC after 5 s idle. The server address is kept only on the box, never in this repo.
+Then open the web UI, tab LMS: switch the player on and set the server (empty = autodiscovery; or `host` / `host:web-port`). The player name is the one shared with Spotify (`PLAYER_NAME` in `/etc/default/streamer-player`, web UI: System, Player name). Settings live in `/etc/default/squeezelite` and are passed by `streamer-squeezelite` as `-o streamer_out -n <name> -m <mac> -C 5 -r <dmix rate> -R vX` (bit-perfect mode: `-o streamer_hw -C 1`, no resampling) plus `-s <server>` only when one is set. `-C 5` releases the DAC after 5 s idle. `-R vX` makes squeezelite resample every track to the dmix rate with soxr, as MPD does: ALSA's own converter is either too slow for the R40 (`samplerate_best` underruns) or limited to 16 bit (`speexrate_medium`, the default for incidental ALSA clients). `SL_RESAMPLE=""` turns it off. The server address is kept only on the box, never in this repo.
 
 Metadata comes from the server, not from squeezelite: `streamer-source-event` asks LMS's JSON-RPC API (`http://<lms>:9000/jsonrpc.js`, `status - 1`) every 2 s, using the configured server, else the one squeezelite is connected to (`ss`, port 3483), else UDP discovery. Covers are `/music/<coverid>/cover_300x300.jpg` for the local library and the track's `artwork_url` for radio and streaming plugins (relative URLs get the server prefixed). Internet radio titles of the form "Artist - Title" are split, with the station name as album; the cover cache key includes the title so per-track artwork can follow. If LMS is unreachable, LMS counts as "not playing"; if squeezelite still holds the audio device then, this is only logged.
 

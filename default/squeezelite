@@ -41,6 +41,12 @@ SL_BUFFER=""
 # ALSA parameters (-a), e.g. "80:4::". Empty = squeezelite default.
 SL_ALSA_PARAMS=""
 
+# Shared mode only: squeezelite resamples every track to the dmix rate with
+# soxr (-r <rate> -R <recipe>; v = very high quality, X = always to that rate).
+# Empty = off, ALSA's plug converter does it then (cheaper, lower quality).
+# Bit-perfect mode never resamples.
+SL_RESAMPLE="vX"
+
 # Anything else for the command line (advanced).
 SB_EXTRA_ARGS=""
 

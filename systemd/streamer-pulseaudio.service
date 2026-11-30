@@ -1,6 +1,6 @@
 [Unit]
 Description=PulseAudio system-mode server (Soloist audio backend)
-After=network.target sound.target streamer-audio-default.service
+After=network.target sound.target streamer-audio-default.service camilladsp.service
 Wants=sound.target
 
 [Service]

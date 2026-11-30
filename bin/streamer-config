@@ -1758,7 +1758,7 @@ def spotify_set_name(name):
 
 LMS_DEFAULTS = {'SL_SOUNDCARD': 'streamer_out', 'SL_MAC': '', 'SB_SERVER_IP': '',
                 'LMS_HTTP_PORT': '9000', 'SL_IDLE_CLOSE': '5', 'SL_BUFFER': '', 'SL_ALSA_PARAMS': '',
-                'SB_EXTRA_ARGS': '', 'LMS_AUTO_RESUME': '0'}
+                'SL_RESAMPLE': 'vX', 'SB_EXTRA_ARGS': '', 'LMS_AUTO_RESUME': '0'}
 MAC_RE = r'([0-9a-f]{2}:){5}[0-9a-f]{2}'
 
 

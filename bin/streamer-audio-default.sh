@@ -232,7 +232,7 @@ conf_for() {
     local card="$1" fmt="$2" rate="$3" def_slave=dmixer key
     [ "$AUDIO_MODE" = exclusive ] && def_slave=streamer_hw
     key=$((5678293 + card + 32 * ($(fmt_index "$fmt") + 8 * (rate / 100))))
-    printf 'defaults.pcm.rate_converter "samplerate_best"\npcm.dmixer {\n    type dmix\n    ipc_key %d\n    ipc_perm 0660\n    ipc_gid audio\n    slave {\n        pcm "hw:%s"\n        rate %s\n        channels 2\n        format %s\n    }\n}\npcm.streamer_hw {\n    type hw\n    card %s\n}\npcm.!default {\n    type plug\n    slave.pcm "%s"\n}\nctl.streamer {\n    type hw\n    card %s\n}\nctl.!default {\n    type hw\n    card %s\n}\n' \
+    printf 'defaults.pcm.rate_converter "speexrate_medium"\npcm.dmixer {\n    type dmix\n    ipc_key %d\n    ipc_perm 0660\n    ipc_gid audio\n    slave {\n        pcm "hw:%s"\n        rate %s\n        channels 2\n        format %s\n    }\n}\npcm.streamer_hw {\n    type hw\n    card %s\n}\npcm.!default {\n    type plug\n    slave.pcm "%s"\n}\nctl.streamer {\n    type hw\n    card %s\n}\nctl.!default {\n    type hw\n    card %s\n}\n' \
         "$key" "$card" "$rate" "$fmt" "$card" "$def_slave" "$card" "$card"
 }
 
@@ -463,12 +463,16 @@ if [ "$hw2" = "$hw" ] && [ "$marker" != "$want_marker" ]; then
     systemctl stop mpd soloist squeezelite streamer-pulseaudio 2>/dev/null || true
     # CamillaDSP holds dmixer (the card) and the loopback open: (re)start it before
     # the players, or stop it when the chain no longer uses it.
+    # Starts are queued with --no-block: this script usually runs inside the start
+    # job of streamer-audio-default.service, and the players and CamillaDSP are
+    # ordered After= it, so a blocking start would wait for this job forever.
+    # The players are ordered After=camilladsp.service, so the queue keeps the order.
     if [ "$(chain_name)" = camilladsp ]; then
-        systemctl restart camilladsp 2>/dev/null || true
+        systemctl restart --no-block camilladsp 2>/dev/null || true
     else
         systemctl stop camilladsp 2>/dev/null || true
     fi
-    if [ ${#running[@]} -gt 0 ]; then systemctl start "${running[@]}" 2>/dev/null || true; fi
+    if [ ${#running[@]} -gt 0 ]; then systemctl start --no-block "${running[@]}" 2>/dev/null || true; fi
     # The "EQ Preamp" softvol control is per card and starts at 0 dB: set it again.
     systemctl start --no-block streamer-eq-restore.service 2>/dev/null || true
     printf '%s\n' "$want_marker" > "$marker_file"

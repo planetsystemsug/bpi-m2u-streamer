@@ -2,13 +2,17 @@
 # Start squeezelite (LMS player) from /etc/default/squeezelite.
 # Used as ExecStart by systemd/squeezelite.service (our native unit; Debian
 # only ships a SysV script). The command line is built here: "-s" only when a server is set (empty = autodiscovery), a fixed
-# player MAC, and "-C" so the DAC is released when idle.
+# player MAC, "-C" so the DAC is released when idle, and in shared mode
+# "-r <rate> -R vX" so squeezelite resamples to the dmix rate itself with soxr
+# (like MPD), instead of leaving it to ALSA's plug converter, which is either
+# too slow for the R40 (samplerate_best) or limited to 16 bit (speexrate).
 # STREAMER_SQUEEZELITE_DRYRUN=1 prints the command instead of running it.
 set -u
 CONF="${STREAMER_SQUEEZELITE_CONF:-/etc/default/squeezelite}"
 MACHINE_ID="${STREAMER_MACHINE_ID_FILE:-/etc/machine-id}"
 AUDIO_DEFAULTS="${STREAMER_AUDIO_DEFAULTS:-/etc/default/streamer-audio}"
 PLAYER_ENV="${STREAMER_PLAYER_ENV:-/etc/default/streamer-player}"
+AUDIO_MARKER="${STREAMER_AUDIO_MARKER:-/run/streamer-audio-active}"
 
 PLAYER_NAME="ClairesStreamer"   # shared with Soloist, see /etc/default/streamer-player
 SL_SOUNDCARD="streamer_out"
@@ -18,6 +22,7 @@ SL_IDLE_CLOSE="5"
 SL_BUFFER=""
 SL_ALSA_PARAMS=""
 SB_EXTRA_ARGS=""
+SL_RESAMPLE="vX"
 # shellcheck source=/dev/null
 [ -r "$CONF" ] && . "$CONF"
 # shellcheck source=/dev/null
@@ -29,6 +34,17 @@ if [ "$AUDIO_MODE" = exclusive ]; then
     SL_SOUNDCARD="streamer_hw"
     SL_IDLE_CLOSE="1"
 fi
+
+# Shared mode: the rate the dmix runs at. The marker written by
+# streamer-audio-default.sh holds the clamped rate the card really got;
+# AUDIO_RATE is the fallback before the first run, 96000 the last resort.
+shared_rate() {
+    local r
+    r="$(sed -n 's/^RATE=\([0-9]*\)$/\1/p' "$AUDIO_MARKER" 2>/dev/null | tail -1)"
+    [ -n "$r" ] || r="$(sed -n 's/^AUDIO_RATE=["'\'']\{0,1\}\([0-9]*\).*/\1/p' "$AUDIO_DEFAULTS" 2>/dev/null | tail -1)"
+    [[ "$r" =~ ^[0-9]{4,6}$ ]] || r=96000
+    echo "$r"
+}
 
 # Same derivation as streamer-config / streamer-source-event (locally administered MAC).
 derived_mac() {
@@ -43,6 +59,9 @@ args=(-o "${SL_SOUNDCARD:-streamer_out}" -n "${PLAYER_NAME:-ClairesStreamer}" -m
 [ -n "$SB_SERVER_IP" ] && args+=(-s "$SB_SERVER_IP")
 [ -n "$SL_BUFFER" ] && args+=(-b "$SL_BUFFER")
 [ -n "$SL_ALSA_PARAMS" ] && args+=(-a "$SL_ALSA_PARAMS")
+if [ "$AUDIO_MODE" != exclusive ] && [ -n "$SL_RESAMPLE" ]; then
+    args+=(-r "$(shared_rate)" -R "$SL_RESAMPLE")
+fi
 # Word splitting is intended: extra args are a plain option list.
 # shellcheck disable=SC2206
 [ -n "$SB_EXTRA_ARGS" ] && args+=($SB_EXTRA_ARGS)

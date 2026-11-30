@@ -555,6 +555,33 @@ class ConfigTest(unittest.TestCase):
         self.assertIn('-n ClairesStreamer', w.stdout)
         self.assertIn('-C 10', w.stdout)
 
+    def test_wrapper_resamples_to_dmix_rate_in_shared_mode(self):
+        audio = self.tmp / 'streamer-audio'
+        marker = self.tmp / 'marker'
+
+        def wrapper():
+            env = {**self.env, 'STREAMER_SQUEEZELITE_DRYRUN': '1', 'STREAMER_AUDIO_DEFAULTS': str(audio),
+                   'STREAMER_AUDIO_MARKER': str(marker)}
+            return subprocess.run(['bash', str(ROOT / 'bin' / 'streamer-squeezelite')], capture_output=True,
+                                  text=True, env=env).stdout
+        audio.write_text('AUDIO_MODE=shared\nAUDIO_RATE=96000\n')
+        self.assertIn('-r 96000 -R vX', wrapper())                         # no marker yet: AUDIO_RATE
+        marker.write_text('CARD=onboard\nMODE=shared\nRATE=48000\nFORMAT=S32_LE\n')
+        self.assertIn('-r 48000 -R vX', wrapper())                         # clamped rate from the marker wins
+        audio.write_text('AUDIO_MODE=exclusive\n')
+        out = wrapper()
+        self.assertNotIn(' -R ', out)                                       # bit-perfect: never resample
+        self.assertIn('-o streamer_hw', out)
+        audio.write_text('AUDIO_MODE=shared\n')
+        with open(self.conf, 'a') as f:
+            f.write('SL_RESAMPLE=""\n')
+        self.assertNotIn(' -R ', wrapper())                                 # switched off by hand
+
+    def test_alsa_rate_converter_is_cheap_enough_for_the_r40(self):
+        # samplerate_best underruns on the R40 (70-90 % CPU for one stream, measured 2026-11-30).
+        sh = (ROOT / 'bin' / 'streamer-audio-default.sh').read_text()
+        self.assertIn('defaults.pcm.rate_converter "speexrate_medium"', sh)
+
     def test_lms_set_rejects_bad_input(self):
         m = self.module()
         for bad in ({'server': 'http://x'}, {'server': 'x:99999'}, {'idle_close': 'x'}, {'buffer': '12'}):

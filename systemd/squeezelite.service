@@ -5,7 +5,7 @@
 # is built by /usr/local/bin/streamer-squeezelite from /etc/default/squeezelite
 # and /etc/default/streamer-player. Disabled until the web UI (tab LMS) turns it on.
 Description=Squeezelite LMS player (Streamer box)
-After=streamer-audio-default.service sound.target network-online.target
+After=streamer-audio-default.service camilladsp.service sound.target network-online.target
 Wants=network-online.target
 
 [Service]

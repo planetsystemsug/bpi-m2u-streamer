@@ -19,6 +19,12 @@ Decisions taken while building (until the user decides otherwise): player name
 Debian unit's `ExecStart` is replaced by a drop-in that runs
 `bin/streamer-squeezelite`, because "-s only when set" needs a conditional.
 
+Found on the test box 2026-11-30: squeezelite sends each track at its own rate, so ALSA's plug
+converter in `streamer_out` had to resample it, and `samplerate_best` underruns on the R40 (70-90 %
+CPU). Squeezelite now resamples itself with soxr in shared mode (`-r <dmix rate> -R vX`,
+`SL_RESAMPLE` in `/etc/default/squeezelite`), like MPD. The ALSA default converter is now
+`speexrate_medium` (flat to 20 kHz, about 35 % CPU, but only 16-bit resolution), used only by incidental ALSA clients.
+
 > **Test environment:** everything here is built and tested on a separate **test box**. The production box is read-only and is never changed or used for tests.
 
 ## Goal
