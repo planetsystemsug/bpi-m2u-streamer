@@ -562,13 +562,20 @@ def hotspot_clients():
 def watchdog():
     """Open the setup hotspot when the box stays offline; close it when it is no longer needed."""
     offline_since = None
+    was_active = False
     time.sleep(30)
     while True:
         try:
             cfg = server_config()
             now = time.time()
+            active = hotspot_active()
+            if active and not was_active:
+                # Started outside this loop (CLI, display menu): the idle clock starts now,
+                # otherwise a box on Ethernet drops a hand-started hotspot within 10 s.
+                activity['t'] = now
+            was_active = active
             idle = now - activity['t']
-            if hotspot_active():
+            if active:
                 busy = idle < cfg['hotspot_idle_seconds'] or hotspot_clients() > 0
                 wired = any(n['kind'] == 'ethernet' and n['addresses'] for n in net_info())
                 if wired and idle > 300:
