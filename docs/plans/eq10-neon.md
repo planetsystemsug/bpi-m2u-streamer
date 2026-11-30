@@ -25,7 +25,12 @@ only; the production box is read-only.
   | 192 kHz (resampled to 96 k) | 27.8 % | 24.9 % |
 
   Eq10 alone at 96 kHz: ~5.3 % -> ~2.3 % (24.5 % of the chain). The biggest remaining part is
-  dmix's mix loop (~38 %); that is a separate topic.
+  dmix's mix loop (~38 %), and that is specific to the onboard codec: alsa-lib 1.2.14 has no ARM
+  mix code, so `generic_mix_areas_32` reads every sample back from the card's DMA buffer, which
+  is mapped uncached on 32-bit ARM. Same 96 kHz stream through a plain dmix: onboard codec 5.8 %
+  of one core (67 % in the loop) vs. 2.9 % on snd-aloop, whose buffer is ordinary cached memory
+  like a USB DAC's. With the USB DAC (production) the loop costs little; not worth patching
+  alsa-lib or the kernel for the onboard fallback. Recheck once a USB DAC is on the test box.
 - Controls (`00. 31 Hz` ... `09. 16 kHz`) unchanged; 40 slider moves during playback, no underruns.
 - Installed on the test box: `/usr/local/lib/ladspa/caps-neon.so`, the updated
   `streamer-audio-default.sh` (prefers it), deb-src enabled, build-essential, linux-perf.
