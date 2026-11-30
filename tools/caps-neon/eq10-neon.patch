@@ -1,0 +1,102 @@
+--- a/Eq.cc
++++ b/Eq.cc
+@@ -93,12 +93,16 @@
+ 	sample_t * s = ports[10];
+ 	sample_t * d = ports[11];
+ 
++#ifdef CAPS_EQ_NEON
++	eq.process_block(s, d, frames);
++#else
+ 	for(uint i = 0; i < frames; ++i)
+ 	{
+ 		sample_t x = s[i];
+ 		x = eq.process(x);
+ 		d[i] = x;
+ 	}
++#endif
+ 
+ 	eq.normal = -normal;
+ 	eq.flush_0();
+--- a/dsp/Eq.h
++++ b/dsp/Eq.h
+@@ -28,6 +28,11 @@
+ #ifndef DSP_EQ_H
+ #define DSP_EQ_H
+ 
++#if defined(__ARM_NEON) || defined(__ARM_NEON__)
++#include <arm_neon.h>
++#define CAPS_EQ_NEON 1
++#endif
++
+ namespace DSP {
+ 
+ template <int Bands, class eq_sample = float>
+@@ -115,6 +120,68 @@
+ 				return r;
+ 			}
+ 
++#ifdef CAPS_EQ_NEON
++		/* NEON block version of process() for float and up to 12 bands: the
++		 * bands run four at a time, and coefficients and state stay in
++		 * registers for the whole block. Same recursion; the factor 2 is
++		 * folded into the coefficients (exact in binary floating point). */
++		void process_block (const float * s, float * d, unsigned n)
++			{
++				static_assert (Bands <= 12, "process_block: at most 12 bands");
++				float A[12] = {0}, B[12] = {0}, C[12] = {0}, G[12] = {0}, F[12] = {0};
++				float Y1[12] = {0}, Y2[12] = {0};
++				int z1 = h, z2 = h ^ 1;
++				bool ramp = false;
++				for (int i = 0; i < Bands; ++i)
++				{
++					A[i] = 2*a[i]; B[i] = 2*b[i]; C[i] = 2*c[i];
++					G[i] = gain[i]; F[i] = gf[i]; ramp |= gf[i] != 1;
++					Y1[i] = y[z1][i]; Y2[i] = y[z2][i];
++				}
++				float32x4_t a0 = vld1q_f32 (A), a1 = vld1q_f32 (A + 4), a2 = vld1q_f32 (A + 8);
++				float32x4_t b0 = vld1q_f32 (B), b1 = vld1q_f32 (B + 4), b2 = vld1q_f32 (B + 8);
++				float32x4_t c0 = vld1q_f32 (C), c1 = vld1q_f32 (C + 4), c2 = vld1q_f32 (C + 8);
++				float32x4_t g0 = vld1q_f32 (G), g1 = vld1q_f32 (G + 4), g2 = vld1q_f32 (G + 8);
++				float32x4_t p0 = vld1q_f32 (Y1), p1 = vld1q_f32 (Y1 + 4), p2 = vld1q_f32 (Y1 + 8);
++				float32x4_t q0 = vld1q_f32 (Y2), q1 = vld1q_f32 (Y2 + 4), q2 = vld1q_f32 (Y2 + 8);
++				float32x4_t vn = vdupq_n_f32 (normal);
++				float xm1 = x[z1], xm2 = x[z2];
++
++				for (unsigned k = 0; k < n; ++k)
++				{
++					float in = s[k];
++					float32x4_t vx = vdupq_n_f32 (in - xm2);
++					xm2 = xm1; xm1 = in;
++					float32x4_t t0 = vmlsq_f32 (vmlaq_f32 (vmlaq_f32 (vn, a0, vx), c0, p0), b0, q0);
++					float32x4_t t1 = vmlsq_f32 (vmlaq_f32 (vmlaq_f32 (vn, a1, vx), c1, p1), b1, q1);
++					float32x4_t t2 = vmlsq_f32 (vmlaq_f32 (vmlaq_f32 (vn, a2, vx), c2, p2), b2, q2);
++					q0 = p0; q1 = p1; q2 = p2;
++					p0 = t0; p1 = t1; p2 = t2;
++					float32x4_t r = vmlaq_f32 (vmlaq_f32 (vmulq_f32 (g0, t0), g1, t1), g2, t2);
++					float32x2_t r2 = vadd_f32 (vget_low_f32 (r), vget_high_f32 (r));
++					d[k] = vget_lane_f32 (vpadd_f32 (r2, r2), 0);
++					if (ramp)
++					{
++						g0 = vmulq_f32 (g0, vld1q_f32 (F));
++						g1 = vmulq_f32 (g1, vld1q_f32 (F + 4));
++						g2 = vmulq_f32 (g2, vld1q_f32 (F + 8));
++					}
++				}
++
++				vst1q_f32 (G, g0); vst1q_f32 (G + 4, g1); vst1q_f32 (G + 8, g2);
++				vst1q_f32 (Y1, p0); vst1q_f32 (Y1 + 4, p1); vst1q_f32 (Y1 + 8, p2);
++				vst1q_f32 (Y2, q0); vst1q_f32 (Y2 + 4, q1); vst1q_f32 (Y2 + 8, q2);
++				/* process() flips h once per sample; y[h] is the newest output */
++				h ^= n & 1;
++				for (int i = 0; i < Bands; ++i)
++				{
++					gain[i] = G[i];
++					y[h][i] = Y1[i]; y[h ^ 1][i] = Y2[i];
++				}
++				x[h] = xm1; x[h ^ 1] = xm2;
++			}
++#endif
++
+ 		/* zap denormals in history */
+ 		void flush_0()
+ 			{

@@ -248,7 +248,9 @@ conf_for() {
 # the preamp is a softvol control on the card. Only switching bypass rewrites
 # this file, and the players are then restarted (mode "reload").
 EQ_CONTROLS=/var/lib/streamer-eq/alsaequal.bin
+# caps.so with NEON (tools/build-caps-neon.sh) when built, else the Debian package's.
 EQ_LADSPA=/usr/lib/ladspa/caps.so
+[ -e /usr/local/lib/ladspa/caps-neon.so ] && EQ_LADSPA=/usr/local/lib/ladspa/caps-neon.so
 eq_plugins_present() { [ -e "$EQ_LADSPA" ] && compgen -G '/usr/lib/*/alsa-lib/libasound_module_pcm_equal.so' >/dev/null; }
 eq_active() { [ "$EQ_BACKEND" = alsaequal ] && [ "$EQ_BYPASS" != 1 ] && [ "$AUDIO_MODE" != exclusive ] && eq_plugins_present; }
 # EQ_BACKEND=camilladsp (room EQ, docs/plans/room-eq.md): streamer_out feeds a dmix on
