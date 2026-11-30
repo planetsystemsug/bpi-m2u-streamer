@@ -194,8 +194,27 @@ def ioctl_struct(fd, request, cls):
     return cls.from_buffer_copy(raw)
 
 
+def changed_rows(old, new, stride):
+    """(first, last) row index that differ between two frames, or None if equal.
+    A missing or differently sized old frame counts as fully changed."""
+    rows = len(new) // stride
+    if old is None or len(old) != len(new):
+        return (0, rows - 1) if rows else None
+    if old == new:
+        return None
+    a, b = memoryview(old), memoryview(new)
+    first = 0
+    while a[first * stride:(first + 1) * stride] == b[first * stride:(first + 1) * stride]:
+        first += 1
+    last = rows - 1
+    while a[last * stride:(last + 1) * stride] == b[last * stride:(last + 1) * stride]:
+        last -= 1
+    return first, last
+
+
 class Framebuffer:
     def __init__(self, path='/dev/fb0'):
+        self._last = None
         self.fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
         self.var = ioctl_struct(self.fd, FBIOGET_VSCREENINFO, FbVarScreeninfo)
         self.fix = ioctl_struct(self.fd, FBIOGET_FSCREENINFO, FbFixScreeninfo)
@@ -257,13 +276,26 @@ class Framebuffer:
             self.var.green.offset, self.var.green.length, self.var.green.msb_right,
             self.var.blue.offset, self.var.blue.length, self.var.blue.msb_right,
         )
-        os.lseek(self.fd, 0, os.SEEK_SET)
-        view = memoryview(frame)
+        # fbtft refreshes only the rows a write() touches, and every refreshed byte
+        # goes over SPI without DMA (~17k interrupts for a full frame), so send just
+        # the band of rows that changed since the last frame.
+        band = changed_rows(self._last, frame, self.stride)
+        if band is None:
+            return
+        first, last = band
+        offset = first * self.stride
+        view = memoryview(frame)[offset:(last + 1) * self.stride]
         while view:
-            written = os.write(self.fd, view)
+            written = os.pwrite(self.fd, view, offset)
             if written <= 0:
                 raise OSError('Short write to framebuffer')
             view = view[written:]
+            offset += written
+        self._last = frame
+
+    def invalidate(self):
+        """Forget the last frame, so the next show() rewrites the whole screen."""
+        self._last = None
 
     def close(self):
         if getattr(self, 'fd', None) is not None:

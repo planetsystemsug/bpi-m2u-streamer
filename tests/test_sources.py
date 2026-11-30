@@ -357,7 +357,7 @@ def display_namespace(tmp):
     tree = ast.parse(app)
     want = {'STATE_FILE_SOURCES', 'STATE_RANK', 'read_state_file', 'read_spotify_state', 'file_snapshots',
             'best_file_snapshot', 'select_snapshot', 'idle_snapshot',
-            'SPOTIFY_FORMAT', 'khz', 'format_label', 'audio_output', 'output_suffix'}
+            'SPOTIFY_FORMAT', 'khz', 'format_label', 'audio_output', 'output_suffix', 'changed_rows'}
     keep = []
     for node in tree.body:
         names = {node.name} if isinstance(node, (ast.FunctionDef, ast.ClassDef)) else \
@@ -372,6 +372,20 @@ def display_namespace(tmp):
 
 
 class DisplayTest(unittest.TestCase):
+    def test_changed_rows(self):
+        cr, stride = self.ns['changed_rows'], 960
+        old = bytes(stride * 320)
+        self.assertEqual(cr(None, old, stride), (0, 319))               # first frame: everything
+        self.assertEqual(cr(old[:-stride], old, stride), (0, 319))      # size change: everything
+        self.assertIsNone(cr(old, bytes(old), stride))                  # identical: nothing
+        new = bytearray(old)
+        new[20 * stride + 5] = 1                                        # progress bar rows (after 180 rotation)
+        new[44 * stride + stride - 1] = 1                               # last byte of a row
+        self.assertEqual(cr(old, new, stride), (20, 44))
+        new = bytearray(old)
+        new[0] = new[-1] = 7
+        self.assertEqual(cr(old, new, stride), (0, 319))
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='disp-'))
         self.ns = display_namespace(self.tmp)
