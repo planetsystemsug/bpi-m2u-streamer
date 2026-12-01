@@ -519,6 +519,7 @@ function renderBt(bt) {
   }
   $('btScan').hidden = false;
   st.append(row('Now playing to', bt.active ? pill('headphones', 'ok') : pill('DAC / speakers')),
+            bt.hold ? row('Headphones', el('span', {class: 'muted'}, 'on hold: the DAC is used until you press Connect or switch them on again')) : '',
             row('Bluetooth', pill(bt.powered ? 'on' : 'off', bt.powered ? 'ok' : 'bad')),
             row('Switching service', pill(bt.service || '?', bt.service === 'active' ? 'ok' : 'bad')));
   const pl = $('bt-paired'); pl.textContent = '';

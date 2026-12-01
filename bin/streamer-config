@@ -1966,6 +1966,11 @@ def bt_selected():
     return mac if MAC_RE.match(mac) else ''
 
 
+def bt_hold():
+    """BT_HOLD=1: the user chose the DAC (Disconnect); no reconnect attempts until Connect."""
+    return audio_defaults().get('BT_HOLD', '0') == '1'
+
+
 def parse_bt_devices(text):
     """`bluetoothctl devices` -> [(MAC, name)]."""
     out = []
@@ -2013,10 +2018,10 @@ def bt_powered():
 
 def bt_state():
     if DRY:
-        return {'installed': True, 'powered': True, 'selected': '', 'active': False, 'paired': [],
+        return {'installed': True, 'powered': True, 'selected': '', 'active': False, 'hold': False, 'paired': [],
                 'service': 'dry-run'}
     st = {'installed': bt_installed(), 'powered': False, 'selected': bt_selected(), 'active': bt_active(),
-          'paired': [], 'service': ''}
+          'hold': bt_hold(), 'paired': [], 'service': ''}
     if not st['installed']:
         return st
     rc, out = sh(['systemctl', 'is-active', 'streamer-bt'])
@@ -2075,6 +2080,7 @@ def bt_pair(mac):
     sh(['bluetoothctl', 'trust', mac], mutate=True)
     with state_lock:
         write_audio_default('BT_DEVICE', mac)         # the newest pairing is the one used
+        write_audio_default('BT_HOLD', 0)
     rc, out = sh(['bluetoothctl', 'connect', mac], timeout=30, mutate=True)
     name = (bt_info(mac) or {}).get('name') or mac
     if rc != 0:
@@ -2088,6 +2094,7 @@ def bt_select(mac):
     bt_check()
     with state_lock:
         write_audio_default('BT_DEVICE', mac)
+        write_audio_default('BT_HOLD', 0)
     sh(['bluetoothctl', 'trust', mac], mutate=True)
     background(['bluetoothctl', 'connect', mac])
     return 'Selected. Connecting; the sound moves over once they are connected.'
@@ -2097,6 +2104,8 @@ def bt_connect(on):
     mac = bt_selected()
     if not mac:
         raise UserError('No headphones selected.')
+    with state_lock:
+        write_audio_default('BT_HOLD', 0 if on else 1)
     if on:
         rc, out = sh(['bluetoothctl', 'connect', mac], timeout=30, mutate=True)
         if rc != 0:
@@ -2104,7 +2113,7 @@ def bt_connect(on):
                             '. Are the headphones on and in range?')
         return 'Connected.'
     sh(['bluetoothctl', 'disconnect', mac], timeout=15, mutate=True)
-    return 'Disconnected. The sound goes back to the DAC.'
+    return 'Disconnected. The sound goes back to the DAC and stays there until you press Connect or switch the headphones on again.'
 
 
 def bt_forget(mac):
@@ -2148,6 +2157,7 @@ def bt_watch():
     log('bt-watch: started')
     gone = seen = 0
     last_try = 0.0
+    was_off = False                 # saw them disconnected while on hold
     while True:
         try:
             mac = bt_selected()
@@ -2155,7 +2165,16 @@ def bt_watch():
             if mac:
                 i = bt_info(mac)
                 ok = bool(i and i['connected'] and bt_has_pcm(mac))
-                if not ok and i is not None and not (i['connected']) and time.time() - last_try > 45 and not bt_active():
+                hold = bt_hold()
+                if hold and i is not None and not i['connected']:
+                    was_off = True
+                elif hold and was_off and i is not None and i['connected']:
+                    # switched on again by hand after a Disconnect: they are wanted again
+                    write_audio_default('BT_HOLD', 0)
+                    hold = was_off = False
+                if hold:
+                    ok = False      # on hold: stay on the DAC even if still connected
+                if not ok and not hold and i is not None and not (i['connected']) and time.time() - last_try > 45 and not bt_active():
                     # trusted headphones normally reconnect themselves; a gentle nudge now and then
                     last_try = time.time()
                     sh(['bluetoothctl', '--timeout', '8', 'connect', mac], timeout=15, mutate=True)

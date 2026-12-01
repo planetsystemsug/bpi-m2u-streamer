@@ -75,6 +75,19 @@ class BluetoothTest(unittest.TestCase):
         self.assertTrue(st['bluetooth'])
         self.assertFalse(st['bit_perfect'])
 
+    def test_disconnect_holds_and_connect_releases(self):
+        m = self.m
+        d = Path(self.tmp) / 'streamer-audio'
+        d.write_text('BT_DEVICE=AA:BB:CC:00:11:22\n')
+        m.DRY = False
+        m.write_audio_default = lambda k, v: d.write_text(
+            ''.join(l + '\n' for l in d.read_text().splitlines() if not l.startswith(k + '=')) + f'{k}={v}\n')
+        self.assertFalse(m.bt_hold())
+        m.bt_connect(False)
+        self.assertTrue(m.bt_hold())
+        m.bt_connect(True)
+        self.assertFalse(m.bt_hold())
+
 
 if __name__ == '__main__':
     unittest.main()
