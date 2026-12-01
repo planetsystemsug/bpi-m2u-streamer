@@ -462,6 +462,10 @@ if [ "$AUDIO_MODE" = exclusive ]; then
 else
     # dmix does not convert: probe in the dmix's own format and rate.
     probe="dd if=/dev/zero bs=256 count=2 2>/dev/null | aplay -q -D dmixer -t raw -f $fmt -r $dmixrate -c 2"
+    # Headphones: the DAC is not used. Probing its dmix at the Bluetooth rate would fail
+    # while an old player still holds the card at its old rate, and the players would
+    # never restart.
+    [ -n "$BT_MAC" ] && probe="true"
 fi
 [ -n "$ctl" ] && probe="$probe && amixer -c $hw sget '$ctl' >/dev/null"
 while [ $i -lt 60 ]; do
