@@ -72,7 +72,7 @@ grep -A3 '^pcm.streamer_out' "$tmp/cdsp-x.conf" | grep -q 'slave.pcm "dmixer"' &
 mac=AA:BB:CC:00:11:22
 gen 0 shared 1 alsaequal $mac > "$tmp/bt.conf"
 parse "$tmp/bt.conf" && ok "bt + EQ: alsa-lib parses it" || { bad "bt + EQ: parse"; cat "$tmp/err"; }
-grep -A3 '^pcm.streamer_bt' "$tmp/bt.conf" | grep -q "slave.pcm \"bluealsa:DEV=$mac,PROFILE=a2dp\"" && ok "bt + EQ: streamer_bt -> bluealsa" || bad "bt + EQ: streamer_bt"
+grep -A8 "^pcm.streamer_bt" "$tmp/bt.conf" | grep -q "pcm \"bluealsa:DEV=$mac,PROFILE=a2dp\"" && ok "bt + EQ: streamer_bt -> bluealsa" || bad "bt + EQ: streamer_bt"
 grep -A6 '^pcm.streamer_eq' "$tmp/bt.conf" | grep -q 'slave.pcm "plug:streamer_bt"' && ok "bt + EQ: EQ feeds the headphones" || bad "bt + EQ: EQ target"
 grep -A4 '^pcm.streamer_out' "$tmp/bt.conf" | grep -q 'pcm "streamer_preamp"' && ok "bt + EQ: streamer_out -> preamp" || bad "bt + EQ: streamer_out"
 gen 0 shared 1 camilladsp $mac > "$tmp/bt-c.conf"

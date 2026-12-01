@@ -81,12 +81,15 @@ case "$AUDIO_RATE" in ''|*[!0-9]*) AUDIO_RATE=96000 ;; esac
 # headphones through the same EQ chain instead of the DAC. A2DP is a lossy 44.1/48 kHz
 # link, so bit-perfect mode and the high rates make no sense there: shared mode at 48 kHz.
 BT_ACTIVE_FILE="${STREAMER_BT_ACTIVE:-/run/streamer-bt-active}"
-BT_MAC="$(head -n1 "$BT_ACTIVE_FILE" 2>/dev/null | tr 'a-f' 'A-F')"
+# Marker line: "<MAC> [rate]" (the rate bluez-alsa negotiated: 44100 or 48000).
+read -r BT_MAC BT_RATE < <(head -n1 "$BT_ACTIVE_FILE" 2>/dev/null | tr 'a-f' 'A-F'; echo) || true
+BT_MAC="${BT_MAC:-}"
+case "${BT_RATE:-}" in 44100|48000) ;; *) BT_RATE=48000 ;; esac
 case "$BT_MAC" in
     [0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]) ;;
     *) BT_MAC="" ;;
 esac
-if [ -n "${BT_MAC:-}" ]; then AUDIO_MODE=shared; AUDIO_RATE=48000; fi
+if [ -n "${BT_MAC:-}" ]; then AUDIO_MODE=shared; AUDIO_RATE=$BT_RATE; fi
 
 # snd-usb-audio is the only driver that creates /proc/asound/cardN/stream0.
 is_usb_card() { [ -e "$SND_PROC/card$1/stream0" ] || readlink -f "$SND_SYS/card$1/device" 2>/dev/null | grep -q "usb"; }
@@ -296,7 +299,7 @@ eq_conf_for() {   # card, dmix format, dmix rate
     local sink=dmixer
     if [ -n "${BT_MAC:-}" ]; then
         sink=streamer_bt
-        printf 'pcm.streamer_bt {\n    type plug\n    slave.pcm "bluealsa:DEV=%s,PROFILE=a2dp"\n}\n' "$BT_MAC"
+        printf 'pcm.streamer_bt {\n    type plug\n    slave {\n        pcm "bluealsa:DEV=%s,PROFILE=a2dp"\n        format S16_LE\n        channels 2\n        rate %s\n    }\n}\n' "$BT_MAC" "${BT_RATE:-48000}"
     fi
     if ! eq_active; then
         printf 'pcm.streamer_out {\n    type plug\n    slave.pcm "%s"\n}\n' "$sink"

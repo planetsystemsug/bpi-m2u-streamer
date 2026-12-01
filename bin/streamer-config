@@ -2118,22 +2118,26 @@ def bt_forget(mac):
 
 
 def bt_marker():
+    """The MAC in BT_ACTIVE ("<MAC> <rate>"), or None."""
     try:
         return BT_ACTIVE.read_text().split()[0].upper()
     except (OSError, IndexError):
         return None
 
 
+def bt_rate(mac):
+    """Sampling rate bluez-alsa negotiated for the A2DP stream (44100 or 48000)."""
+    rc, out = sh(['bluealsa-cli', 'info', f"/org/bluealsa/hci0/dev_{mac.replace(':', '_')}/a2dpsrc/sink"])
+    m = re.search(r'Sampling:\s*(\d+)', out) if rc == 0 else None
+    return int(m.group(1)) if m and m.group(1) in ('44100', '48000') else 48000
+
+
 def bt_set_marker(mac):
     """Write or remove BT_ACTIVE; True when it changed."""
-    try:
-        old = BT_ACTIVE.read_text().strip()
-    except OSError:
-        old = ''
-    if (mac or '') == old:
+    if (mac or None) == bt_marker():
         return False
     if mac:
-        BT_ACTIVE.write_text(mac + '\n')
+        BT_ACTIVE.write_text(f'{mac} {bt_rate(mac)}\n')
     else:
         BT_ACTIVE.unlink(missing_ok=True)
     return True
