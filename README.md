@@ -27,6 +27,7 @@
 - [Local music](#local-music)
 - [Qobuz](#qobuz)
 - [LMS / Squeezelite](#lms--squeezelite-optional)
+- [Bluetooth headphones](#bluetooth-headphones)
 - [Setup web UI and display menu](#setup-web-ui-and-display-menu)
 - [Room EQ (REW) and CamillaDSP](#room-eq-rew-and-camilladsp)
 - [Display](#display)
@@ -42,7 +43,8 @@
 - **USB amp hotplug**: the audio output follows the USB amplifier when it is plugged in and falls back to onboard audio when it is not. Playback resumes on the new card without manual steps.
 - **Last one started wins**: starting Spotify pauses MPD (resumed when the Spotify session ends); starting MPD pauses Spotify.
 - **Equalizer** for all sources (10-band graphic, presets, bypass), adjusted live in the web UI; presets also from the display menu.
-- **Now-playing display** with album art, progress, a boot splash and a bouncing-logo idle screen.
+- **Now-playing display** with album art, progress, a boot splash and a bouncing-picture screensaver; a headphone icon shows while Bluetooth headphones are the output.
+- **Bluetooth headphones** (optional): connected headphones become the output for all sources, through the equalizer; see [Bluetooth headphones](#bluetooth-headphones).
 - **Setup without SSH**: a small web UI (Wi-Fi, Ethernet, audio output, equalizer, Spotify key, display flip, remote key map, host name, time zone) and a touch/remote menu on the display; a fresh box with no network opens its own setup hotspot.
 - **Self-maintaining**: Soloist builds expire after 90 days, so a weekly timer fetches the latest build.
 
@@ -171,7 +173,7 @@ Pair in the web UI (Audio tab, "Bluetooth headphones": put the headphones in pai
 
 How it works: `streamer-bt.service` polls the selected headphones. When they are connected and bluez-alsa has their stream, it writes the MAC to `/run/streamer-bt-active` and runs `streamer-audio-default.sh reload`. With that file present the script ends the chain in the headphones: `streamer_out` -> preamp -> alsaequal -> `streamer_bt` (`bluealsa:DEV=<mac>,PROFILE=a2dp`) instead of `dmixer`, shared mode at 48 kHz, so MPD, Spotify and LMS all go through the EQ and the live sliders work. When the headphones leave (three bad polls, about 6 s) the file is removed and the chain returns to the DAC. The display shows a headphone icon in its header while they are the output; the display menu has a "Connect <name>" / "Headphones off" row, and the remote action `headphones` (`streamer-config bt-toggle`, map it to a key in the Remote tab) flips between headphones and DAC. **Disconnect** (web UI, or `streamer-config bt-connect off`) sets `BT_HOLD=1`: the sound goes back to the DAC and the watcher stops reconnecting until you press Connect or switch the headphones off and on again. While connected: bit-perfect mode is parked (A2DP is lossy), and with the CamillaDSP engine the room EQ is skipped (it corrects the loudspeakers) while the 10-band user EQ runs in ALSA. The players restart on every switch.
 
-Not verified with real headphones yet (none were available): pairing, the live reconnect and the sound itself. Checked on the test box: radio and bluez/bluez-alsa up, scan works, a simulated connection rewrites `asound.conf` so the chain resolves down to bluez-alsa and back.
+Verified on the test box 2026-12-01 with Moondrop Golden Ages 2 (SBC, 48 kHz): pairing from the web UI, connecting, sound from LMS/MPD through the EQ, switching to the DAC and back, Disconnect hold, `bt-toggle`. Not verified: reconnect after the headphones power-cycle on their own, Spotify over Bluetooth, the remote key, the display menu row on a panel. Details and the problems met on the way: [docs/plans/bluetooth.md](docs/plans/bluetooth.md).
 
 ## Repository layout
 
@@ -494,7 +496,7 @@ The watcher rewrites the state file every 30 s while a session is playing or pau
 
 ### Idle screen
 
-After `idle_clear_seconds` (default **180 s**) in a *paused or stopped* state, the display switches from the track view to an idle screen: a 96x96 circular BPi M2U logo bouncing around on a black background (the screen is not simply blanked). It animates at about 2.5 FPS (one frame every 0.4 s), moving at roughly 42 px/s horizontally and 30 px/s vertically, and reflects off the screen edges.
+After `idle_clear_seconds` (default **180 s**) in a *paused or stopped* state, the display switches from the track view to an idle screen: the screensaver picture (`deploy/screensaver.png`, an astronaut with a lotus, 103x127 px, installed to `/opt/music-display/screensaver.png`; source in `docs/img/screensaver.jpg`) bouncing around on a black background (the screen is not simply blanked). If the picture is missing it falls back to the 96x96 circular BPi M2U logo, then to a dot. It animates at about 2.5 FPS (one frame every 0.4 s), moving at roughly 18 px/s horizontally and 13 px/s vertically, and reflects off the screen edges. To change the picture: crop it to its content, scale to about 130 px tall, make the background pure black (it is pasted onto a black frame), save as `deploy/screensaver.png`, re-run `deploy_music_display.sh`.
 
 - The timer starts when the state becomes paused or stopped. Switching between the two does not restart it.
 - A tap anywhere on the touch panel leaves the idle screen, shows the track view (with the play/pause button) again and restarts the idle timer. The waking tap does not toggle playback.
@@ -522,6 +524,7 @@ Default config:
 - Redraws happen only when something visible changes (position bucketed per second).
 - `music-display-boot-splash.service` shows the splash (top of this page) while the box boots. `install_bootsplash.sh` also sets a serial-only console, `quiet`, `systemd.show_status=false` and `udev.log_level=0` in `/boot/armbianEnv.txt`, so nothing but the splash appears on the panel.
 - A drop-in disables the console cursor blink on fbcon.
+- Header: the ≡ menu icon sits in the centre (tap area x 180..300, top 44 px), the format and source pill on the right; a headphone icon left of the menu icon shows while `/run/streamer-bt-active` exists.
 
 ## Remote control (IR)
 
@@ -569,6 +572,9 @@ cat /var/lib/music-display/lms.json     # LMS state as seen by the watcher (serv
 ```
 
 ## Verified working
+
+As of 2026-12-01 (test box, not production): Bluetooth headphones as described in [Bluetooth headphones](#bluetooth-headphones); screensaver picture on the panel (also patched into the production display app, the only production change).
+
 
 As of 2026-11-20:
 
