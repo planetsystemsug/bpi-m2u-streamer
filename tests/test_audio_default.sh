@@ -100,5 +100,18 @@ defaults AUDIO_MODE=exclusive AUDIO_MIXER=hardware
 m2="$(run render 1 | grep '^CONF=')"
 if [ -n "$m1" ] && [ "$m1" != "$m2" ]; then echo "ok   marker changes with AUDIO_MIXER"; else echo "FAIL marker ignores AUDIO_MIXER"; fail=1; fi
 
+# Bluetooth headphones connected (marker file): shared mode at 48 kHz whatever the settings say.
+echo "AA:BB:CC:00:11:22" > "$tmp/btactive"
+defaults AUDIO_MODE=exclusive AUDIO_RATE=192000
+out="$(STREAMER_BT_ACTIVE="$tmp/btactive" run render 1)"
+has "bt: shared even if bit-perfect is set" "MODE=shared" "$out"
+has "bt: 48 kHz dmix" "        rate 48000" "$out"
+has "bt: mpd at 48k" 'format          "48000:32:2"' "$out"
+has "bt: sink is bluealsa" 'bluealsa:DEV=AA:BB:CC:00:11:22,PROFILE=a2dp' "$out"
+has "bt: effective" "S32_LE 48000" "$(STREAMER_BT_ACTIVE="$tmp/btactive" run effective 1)"
+echo "garbage" > "$tmp/btactive"
+out="$(STREAMER_BT_ACTIVE="$tmp/btactive" run render 1)"
+has "bt: invalid marker ignored" "MODE=exclusive" "$out"
+
 check "usage without card" "2" "$(run caps >/dev/null 2>&1; echo $?)"
 exit $fail

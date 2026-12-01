@@ -155,6 +155,24 @@ With `STREAMER_SOURCE_PREEMPT=stop` in `/etc/default/streamer-source`, pre-empte
 
 Soloist builds expire 90 days after their build date (exit code 10). `streamer-soloist-update.timer` re-downloads the latest arm32 build weekly, replaces `/opt/soloist` if it changed, and restarts `soloist`.
 
+## Bluetooth headphones
+
+Optional. The streamer sends audio to Bluetooth headphones (A2DP source) through the same equalizer as the DAC. Hardware: the onboard AP6212 controller (`hci0`); no dongle needed.
+
+```sh
+apt-get install -y bluez bluez-alsa-utils libasound2-plugin-bluez
+systemctl disable --now bluealsa-aplay        # plays incoming audio; not wanted
+install -Dm644 systemd/bluealsa.service.d/10-source-only.conf /etc/systemd/system/bluealsa.service.d/10-source-only.conf
+cp systemd/streamer-bt.service /etc/systemd/system/
+systemctl daemon-reload && systemctl restart bluealsa && systemctl enable --now streamer-bt
+```
+
+Pair in the web UI (Audio tab, "Bluetooth headphones": put the headphones in pairing mode, Search, Pair) or on the CLI: `streamer-config bt-scan`, `streamer-config bt-pair <mac>`. The newest pairing becomes `BT_DEVICE` in `/etc/default/streamer-audio`; `bt-select`, `bt-connect on|off` and `bt-forget` manage the rest.
+
+How it works: `streamer-bt.service` polls the selected headphones. When they are connected and bluez-alsa has their stream, it writes the MAC to `/run/streamer-bt-active` and runs `streamer-audio-default.sh reload`. With that file present the script ends the chain in the headphones: `streamer_out` -> preamp -> alsaequal -> `streamer_bt` (`bluealsa:DEV=<mac>,PROFILE=a2dp`) instead of `dmixer`, shared mode at 48 kHz, so MPD, Spotify and LMS all go through the EQ and the live sliders work. When the headphones leave (three bad polls, about 6 s) the file is removed and the chain returns to the DAC. While connected: bit-perfect mode is parked (A2DP is lossy), and with the CamillaDSP engine the room EQ is skipped (it corrects the loudspeakers) while the 10-band user EQ runs in ALSA. The players restart on every switch.
+
+Not verified with real headphones yet (none were available): pairing, the live reconnect and the sound itself. Checked on the test box: radio and bluez/bluez-alsa up, scan works, a simulated connection rewrites `asound.conf` so the chain resolves down to bluez-alsa and back.
+
 ## Repository layout
 
 | Path | Deployed to | Purpose |
@@ -172,6 +190,7 @@ Soloist builds expire 90 days after their build date (exit code 10). `streamer-s
 | `default/streamer-audio` | `/etc/default/streamer-audio` | `PCM_VOLUME` (DAC volume applied on card activation, default 60), `PCM_CONTROL` (empty = detect), `AUDIO_CARD` (force one card by id; empty = USB first), `AUDIO_MODE` (`shared` / `exclusive`), `AUDIO_RATE` (shared mode, default 96000), `AUDIO_MIXER` (exclusive mode, `hardware` default / `software`), `EQ_BYPASS` (1 = equalizer out of the chain), `EQ_BACKEND` (`alsaequal` default / `camilladsp` / `none`, set by the web UI) |
 | `bin/streamer-audio-default.sh` | `/usr/local/bin/` | Event-driven (`add <card>` / `remove` / `scan` all do the same): recompute the default card, detect its formats/rates, update `/etc/asound.conf`, `/etc/mpd_local.conf` and the PulseAudio sample spec and sink, restart players once the target is usable. Mode `reload` rewrites and restarts the players (EQ bypass switch). Read-only modes `caps`, `effective`, `mixer`, `render` |
 | `systemd/streamer-audio-default.service` | `/etc/systemd/system/` | Oneshot at boot, runs the script in `scan` mode after `sound.target` |
+| `systemd/streamer-bt.service`<br>`systemd/bluealsa.service.d/10-source-only.conf` | `/etc/systemd/system/`<br>`/etc/systemd/system/bluealsa.service.d/` | Optional Bluetooth headphones: `streamer-config bt-watch` follows the selected headphones and switches the audio chain; bluealsa runs as A2DP source only (see [Bluetooth headphones](#bluetooth-headphones)) |
 | `systemd/streamer-eq-restore.service` | `/etc/systemd/system/` | Oneshot at boot (and after a card switch): creates the shared EQ controls file and re-applies `/etc/streamer-eq.json` (bands, preamp) |
 | `udev/99-usb-audio.rules` | `/etc/udev/rules.d/` | Runs the script on sound-card add/remove events |
 | `mpd/mpd.conf` | `/etc/mpd.conf` | Music dir `/mnt/music_library`, bound to 0.0.0.0; includes the generated `/etc/mpd_local.conf` (`soxr` resampler, ALSA output: shared = `streamer_out` (alsaequal EQ or the CamillaDSP loopback, then `dmixer`) at `AUDIO_RATE`, exclusive = `streamer_hw` at the track's rate) |

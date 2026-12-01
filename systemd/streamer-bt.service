@@ -1,0 +1,14 @@
+[Unit]
+Description=Bluetooth headphones: switch the audio chain when they connect or leave
+After=bluetooth.service bluealsa.service streamer-audio-default.service
+Wants=bluetooth.service bluealsa.service
+
+[Service]
+# Removes a stale marker at start: after a reboot the headphones are not connected yet.
+ExecStartPre=/bin/rm -f /run/streamer-bt-active
+ExecStart=/usr/local/bin/streamer-config bt-watch
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

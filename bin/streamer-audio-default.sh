@@ -75,6 +75,19 @@ EQ_BACKEND=alsaequal  # alsaequal | camilladsp (room EQ) | none
 case "$AUDIO_MODE" in shared|exclusive) ;; *) AUDIO_MODE=shared ;; esac
 case "$AUDIO_RATE" in ''|*[!0-9]*) AUDIO_RATE=96000 ;; esac
 
+# Bluetooth headphones (docs/plans/bluetooth.md): streamer-config bt-watch writes the
+# MAC of the connected, selected headphones into BT_ACTIVE_FILE and removes the file
+# when they go away. While it exists, every player's PCM (streamer_out) feeds the
+# headphones through the same EQ chain instead of the DAC. A2DP is a lossy 44.1/48 kHz
+# link, so bit-perfect mode and the high rates make no sense there: shared mode at 48 kHz.
+BT_ACTIVE_FILE="${STREAMER_BT_ACTIVE:-/run/streamer-bt-active}"
+BT_MAC="$(head -n1 "$BT_ACTIVE_FILE" 2>/dev/null | tr 'a-f' 'A-F')"
+case "$BT_MAC" in
+    [0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]) ;;
+    *) BT_MAC="" ;;
+esac
+if [ -n "${BT_MAC:-}" ]; then AUDIO_MODE=shared; AUDIO_RATE=48000; fi
+
 # snd-usb-audio is the only driver that creates /proc/asound/cardN/stream0.
 is_usb_card() { [ -e "$SND_PROC/card$1/stream0" ] || readlink -f "$SND_SYS/card$1/device" 2>/dev/null | grep -q "usb"; }
 card_id() { cat "$SND_SYS/card$1/id" 2>/dev/null || cat "$SND_PROC/card$1/id" 2>/dev/null; }
@@ -252,7 +265,9 @@ EQ_CONTROLS=/var/lib/streamer-eq/alsaequal.bin
 EQ_LADSPA=/usr/lib/ladspa/caps.so
 [ -e /usr/local/lib/ladspa/caps-neon.so ] && EQ_LADSPA=/usr/local/lib/ladspa/caps-neon.so
 eq_plugins_present() { [ -e "$EQ_LADSPA" ] && compgen -G '/usr/lib/*/alsa-lib/libasound_module_pcm_equal.so' >/dev/null; }
-eq_active() { [ "$EQ_BACKEND" = alsaequal ] && [ "$EQ_BYPASS" != 1 ] && [ "$AUDIO_MODE" != exclusive ] && eq_plugins_present; }
+# With headphones connected the user EQ always runs here in ALSA, whatever EQ_BACKEND
+# says: the room EQ (CamillaDSP) corrects the loudspeakers in the room, not headphones.
+eq_active() { { [ "$EQ_BACKEND" = alsaequal ] || [ -n "${BT_MAC:-}" ]; } && [ "$EQ_BYPASS" != 1 ] && [ "$AUDIO_MODE" != exclusive ] && eq_plugins_present; }
 # EQ_BACKEND=camilladsp (room EQ, docs/plans/room-eq.md): streamer_out feeds a dmix on
 # the snd-aloop card at the dmix rate; CamillaDSP (camilladsp.service) captures the
 # other end, applies room EQ + user EQ and plays to plug:dmixer, so dmixer, the
@@ -262,7 +277,7 @@ eq_active() { [ "$EQ_BACKEND" = alsaequal ] && [ "$EQ_BYPASS" != 1 ] && [ "$AUDI
 is_loopback() { [ "$(card_id "$1")" = Loopback ]; }
 loopback_present() { grep -q '\[Loopback' "$SND_PROC/cards" 2>/dev/null; }
 chain_name() {
-    if [ "$EQ_BACKEND" = camilladsp ] && [ "$AUDIO_MODE" != exclusive ] && loopback_present; then echo camilladsp
+    if [ -z "${BT_MAC:-}" ] && [ "$EQ_BACKEND" = camilladsp ] && [ "$AUDIO_MODE" != exclusive ] && loopback_present; then echo camilladsp
     elif eq_active; then echo alsaequal; else echo none; fi
 }
 eq_conf_for() {   # card, dmix format, dmix rate
@@ -276,8 +291,15 @@ eq_conf_for() {   # card, dmix format, dmix rate
         printf 'pcm.streamer_out {\n    type plug\n    slave.pcm "streamer_loop"\n}\n'
         return
     fi
+    # The end of the chain: the DAC's dmix, or the headphones (bluez-alsa; plug converts
+    # to the S16 stereo the A2DP codec wants, and to whatever rate it negotiated).
+    local sink=dmixer
+    if [ -n "${BT_MAC:-}" ]; then
+        sink=streamer_bt
+        printf 'pcm.streamer_bt {\n    type plug\n    slave.pcm "bluealsa:DEV=%s,PROFILE=a2dp"\n}\n' "$BT_MAC"
+    fi
     if ! eq_active; then
-        printf 'pcm.streamer_out {\n    type plug\n    slave.pcm "dmixer"\n}\n'
+        printf 'pcm.streamer_out {\n    type plug\n    slave.pcm "%s"\n}\n' "$sink"
         return
     fi
     # min_dB -12.5 with 26 steps = 0.5 dB per step; step 0 (possibly mute) is never used.
@@ -286,7 +308,7 @@ eq_conf_for() {   # card, dmix format, dmix rate
     # seen on the test box 2026-11-29), so every player converts once, here.
     printf 'pcm.streamer_out {\n    type plug\n    slave {\n        pcm "streamer_preamp"\n        format S32_LE\n        rate %s\n    }\n}\n' "${3:-48000}"
     printf 'pcm.streamer_preamp {\n    type softvol\n    slave.pcm "plug:streamer_eq"\n    control {\n        name "EQ Preamp"\n        card %s\n    }\n    min_dB -12.5\n    max_dB 0.0\n    resolution 26\n}\n' "$1"
-    printf 'pcm.streamer_eq {\n    type equal\n    slave.pcm "plug:dmixer"\n    library "%s"\n    module "Eq10"\n    controls "%s"\n}\n' "$EQ_LADSPA" "$EQ_CONTROLS"
+    printf 'pcm.streamer_eq {\n    type equal\n    slave.pcm "plug:%s"\n    library "%s"\n    module "Eq10"\n    controls "%s"\n}\n' "$sink" "$EQ_LADSPA" "$EQ_CONTROLS"
 }
 # The whole asound.conf: base PCMs (card, format, dmix rate) plus the EQ chain.
 asound_conf_for() { conf_for "$@"; eq_conf_for "$@"; }

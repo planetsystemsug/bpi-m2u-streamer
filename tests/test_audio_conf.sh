@@ -20,11 +20,11 @@ bad() { echo "FAIL $1"; fail=1; }
 } > "$tmp/lib.sh"
 grep -q '^asound_conf_for()' "$tmp/lib.sh" || { echo "FAIL eq chain block not found"; exit 1; }
 
-gen() {   # gen <EQ_BYPASS> <AUDIO_MODE> <plugins present: 1|0> [EQ_BACKEND]
+gen() {   # gen <EQ_BYPASS> <AUDIO_MODE> <plugins present: 1|0> [EQ_BACKEND] [BT_MAC]
     (
         # shellcheck disable=SC1091
         . "$tmp/lib.sh"
-        EQ_BYPASS=$1; AUDIO_MODE=$2; EQ_BACKEND=${4:-alsaequal}
+        EQ_BYPASS=$1; AUDIO_MODE=$2; EQ_BACKEND=${4:-alsaequal}; BT_MAC=${5:-}
         if [ "$3" = 1 ]; then eq_plugins_present() { true; }; else eq_plugins_present() { false; }; fi
         loopback_present() { true; }
         asound_conf_for 1 S32_LE 96000
@@ -66,4 +66,19 @@ grep -A8 '^pcm.streamer_loop' "$tmp/cdsp.conf" | grep -q 'rate 96000' && ok "cam
 ! grep -q '^pcm.streamer_eq\|^pcm.streamer_preamp' "$tmp/cdsp.conf" && ok "camilladsp: no alsaequal pcms" || bad "camilladsp: alsaequal pcms present"
 gen 0 exclusive 1 camilladsp > "$tmp/cdsp-x.conf"
 grep -A3 '^pcm.streamer_out' "$tmp/cdsp-x.conf" | grep -q 'slave.pcm "dmixer"' && ok "camilladsp + bit-perfect: plain" || bad "camilladsp + bit-perfect: not bypassed"
+
+# Bluetooth headphones: the same chain, ending in bluez-alsa instead of the dmix.
+# (Rate 48000: streamer-audio-default.sh passes the A2DP rate as the dmix rate.)
+mac=AA:BB:CC:00:11:22
+gen 0 shared 1 alsaequal $mac > "$tmp/bt.conf"
+parse "$tmp/bt.conf" && ok "bt + EQ: alsa-lib parses it" || { bad "bt + EQ: parse"; cat "$tmp/err"; }
+grep -A3 '^pcm.streamer_bt' "$tmp/bt.conf" | grep -q "slave.pcm \"bluealsa:DEV=$mac,PROFILE=a2dp\"" && ok "bt + EQ: streamer_bt -> bluealsa" || bad "bt + EQ: streamer_bt"
+grep -A6 '^pcm.streamer_eq' "$tmp/bt.conf" | grep -q 'slave.pcm "plug:streamer_bt"' && ok "bt + EQ: EQ feeds the headphones" || bad "bt + EQ: EQ target"
+grep -A4 '^pcm.streamer_out' "$tmp/bt.conf" | grep -q 'pcm "streamer_preamp"' && ok "bt + EQ: streamer_out -> preamp" || bad "bt + EQ: streamer_out"
+gen 0 shared 1 camilladsp $mac > "$tmp/bt-c.conf"
+grep -A6 '^pcm.streamer_eq' "$tmp/bt-c.conf" | grep -q 'plug:streamer_bt' && ok "bt + camilladsp engine: user EQ in ALSA, no room EQ" || bad "bt + camilladsp engine"
+! grep -q 'streamer_loop' "$tmp/bt-c.conf" && ok "bt + camilladsp engine: loopback not used" || bad "bt + camilladsp engine: loopback used"
+gen 1 shared 1 alsaequal $mac > "$tmp/bt-b.conf"
+grep -A3 '^pcm.streamer_out' "$tmp/bt-b.conf" | grep -q 'slave.pcm "streamer_bt"' && ok "bt + bypass: streamer_out -> streamer_bt" || bad "bt + bypass"
+! grep -q '^pcm.streamer_eq' "$tmp/bt-b.conf" && ok "bt + bypass: no EQ pcms" || bad "bt + bypass: EQ pcms"
 exit $fail

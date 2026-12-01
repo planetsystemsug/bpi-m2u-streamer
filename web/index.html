@@ -131,6 +131,18 @@ textarea { width: 100%; min-height: 120px; padding: 10px; font: 13px/1.4 ui-mono
     <p class="muted">"Automatic" uses a USB amplifier when plugged in and the onboard output otherwise.
       Players restart for a few seconds when the output changes.</p>
   </div>
+  <div class="card" id="bt-card">
+    <h2>Bluetooth headphones</h2>
+    <div id="bt-state"></div>
+    <div id="bt-paired"></div>
+    <button class="act" id="btScan">Search for headphones</button>
+    <div id="bt-found"></div>
+    <p class="muted">Put the headphones in pairing mode first (usually hold the power button until the light flashes),
+      then search and tap Pair. Once paired they connect by themselves when switched on. While they are connected, all
+      sources (music library, Spotify, LMS) play to them through the equalizer and the DAC is silent; when they leave, the
+      sound returns to the DAC after a few seconds. Bluetooth is lossy (about 48 kHz), so bit-perfect mode and the room
+      correction for the loudspeakers are not used meanwhile. The equalizer is on the Sound tab.</p>
+  </div>
   <div class="card">
     <h2>Sound quality</h2>
     <div id="q-now"></div>
@@ -451,6 +463,7 @@ function render() {
   }
   $('a-vol').value = S.audio.pcm_volume;
   renderQuality(S.audio.quality);
+  renderBt(S.bluetooth);
   // sound
   renderEq(S.eq);
   // spotify
@@ -494,6 +507,48 @@ function render() {
   const ss = $('s-svc'); if (!ss.options.length) for (const k of Object.keys(S.system.services)) if (k !== 'streamer-config') ss.append(el('option', {}, k));
 }
 
+// --- Bluetooth headphones ---
+let BT_FOUND = [];
+function renderBt(bt) {
+  const card = $('bt-card'); if (!bt) { card.hidden = true; return; }
+  card.hidden = false;
+  const st = $('bt-state'); st.textContent = '';
+  if (!bt.installed) {
+    st.append(el('p', {class: 'muted'}, 'Not installed: apt-get install bluez bluez-alsa-utils libasound2-plugin-bluez, then enable streamer-bt (see the README).'));
+    $('btScan').hidden = true; return;
+  }
+  $('btScan').hidden = false;
+  st.append(row('Now playing to', bt.active ? pill('headphones', 'ok') : pill('DAC / speakers')),
+            row('Bluetooth', pill(bt.powered ? 'on' : 'off', bt.powered ? 'ok' : 'bad')),
+            row('Switching service', pill(bt.service || '?', bt.service === 'active' ? 'ok' : 'bad')));
+  const pl = $('bt-paired'); pl.textContent = '';
+  for (const d of bt.paired) {
+    pl.append(row([el('b', {}, d.name), ' ', d.connected ? pill('connected', 'ok') : '', d.selected ? pill('in use') : ''],
+      el('span', {},
+        d.selected ? '' : el('button', {class: 'act sec', onclick: () => post('bt/select', {mac: d.mac})}, 'Use'),
+        d.selected ? el('button', {class: 'act sec', onclick: () => post('bt/connect', {on: !d.connected})}, d.connected ? 'Disconnect' : 'Connect') : '',
+        el('button', {class: 'act sec', onclick: () => confirm('Forget ' + d.name + '?') && post('bt/forget', {mac: d.mac})}, 'Forget'))));
+  }
+  if (!bt.paired.length) pl.append(el('p', {class: 'muted'}, 'No headphones paired yet.'));
+  const fl = $('bt-found'); fl.textContent = '';
+  for (const d of BT_FOUND) {
+    fl.append(row(d.name, el('button', {class: 'act', onclick: async () => {
+      toast('Pairing ' + d.name + '…'); BT_FOUND = BT_FOUND.filter(x => x.mac !== d.mac);
+      await post('bt/pair', {mac: d.mac});
+    }}, 'Pair')));
+  }
+}
+$('btScan').onclick = async () => {
+  const b = $('btScan'); b.disabled = true; b.textContent = 'Searching…';
+  try {
+    const j = await api('bt/scan', {});
+    BT_FOUND = j.found || [];
+    toast(BT_FOUND.length ? BT_FOUND.length + ' found.' : 'Nothing found. Are the headphones in pairing mode?', !BT_FOUND.length);
+  } catch (e) { toast(e.message, true); }
+  b.disabled = false; b.textContent = 'Search for headphones';
+  renderBt(S && S.bluetooth);
+};
+
 // --- equalizer: sliders are sent live, debounced; a full reload only after preset/bypass changes ---
 let EQ = null, eqTimer = null, eqBusy = false, eqDirty = false;
 function eqFmt(x) { return (x > 0 ? '+' : '') + (+x).toFixed(1).replace(/\.0$/, ''); }
@@ -502,7 +557,8 @@ function renderEq(eq) {
   EQ = eq;
   const blocked = eq.bit_perfect || !eq.available;
   $('eq-note').textContent = eq.bit_perfect ? 'Bit-perfect mode is on: the EQ is bypassed and cannot be changed.'
-    : (!eq.available ? eq.reason : (eq.bypass ? 'Bypassed: the settings below are kept but not heard.' : ''));
+    : (!eq.available ? eq.reason : (eq.bypass ? 'Bypassed: the settings below are kept but not heard.'
+       : (eq.bluetooth ? 'Bluetooth headphones are connected: the equalizer is applied to them.' : '')));
   $('eq-bypass').checked = eq.bypass || eq.bit_perfect;
   $('eq-bypass').disabled = blocked;
   $('eq-body').className = blocked ? 'off' : '';          // still editable while bypassed

@@ -24,6 +24,11 @@
   streamer-config camilladsp-config              write the CamillaDSP config (camilladsp.service runs it)
   streamer-config room-import <file> [auto|both|left|right]   import a REW filter export
   streamer-config room on|off                    room EQ on/off (live, no dropout)
+  streamer-config bt-state                       JSON: Bluetooth headphones (paired, selected, in use)
+  streamer-config bt-scan                        look for headphones in pairing mode (12 s)
+  streamer-config bt-pair <mac>                  pair + trust + connect (and select) headphones
+  streamer-config bt-select <mac> | bt-connect on|off | bt-forget <mac>
+  streamer-config bt-watch                       service loop: switch the audio chain to connected headphones
 
 The web UI is protected by a 6-digit PIN that is shown on the display's menu
 (Info) and printed to the journal at start. It is plain HTTP for the LAN, so the
@@ -88,6 +93,7 @@ HOTSPOT_UNIT = 'streamer-hotspot'
 HOTSPOT_IP = '192.168.4.1'
 AUDIO_SCRIPT = '/usr/local/bin/streamer-audio-default.sh'
 AUDIO_MARKER = Path(os.environ.get('STREAMER_AUDIO_MARKER', '/run/streamer-audio-active'))
+BT_ACTIVE = Path(os.environ.get('STREAMER_BT_ACTIVE', '/run/streamer-bt-active'))
 AUDIO_MODES = ('shared', 'exclusive')
 AUDIO_RATES = (44100, 48000, 88200, 96000, 176400, 192000)
 REPO_DIR = Path(__file__).resolve().parent.parent
@@ -933,7 +939,8 @@ def eq_preamp(d, applied):
 
 
 def bit_perfect():
-    return audio_defaults().get('AUDIO_MODE', 'shared') == 'exclusive'
+    # Over Bluetooth the setting is parked: A2DP is lossy, the chain runs shared with the EQ.
+    return audio_defaults().get('AUDIO_MODE', 'shared') == 'exclusive' and not bt_active()
 
 
 class EqBackend:
@@ -1079,6 +1086,8 @@ EQ_BACKENDS = {AlsaEqualBackend.name: AlsaEqualBackend}
 
 def eq_backend(d=None):
     name = (d or eq_settings())['eq_backend']
+    if bt_active() and name != 'alsaequal':
+        name = 'alsaequal'       # headphones: the 10-band EQ always runs in ALSA (see streamer-audio-default.sh)
     cls = EQ_BACKENDS.get(name)
     if cls is None:
         raise UserError(f'Unknown equalizer backend "{name}" (known: {", ".join(EQ_BACKENDS)}).')
@@ -1108,7 +1117,8 @@ def eq_state():
         reason = 'Bit-perfect mode is on: the equalizer is bypassed.'
     return {
         'backend': d['eq_backend'], 'backends': list(EQ_BACKENDS), 'available': ok, 'reason': reason,
-        'bypass': bypass, 'bit_perfect': bp, 'active': ok and not bypass and not bp,
+        'bypass': bypass, 'bit_perfect': bp, 'bluetooth': bt_active(),
+        'active': ok and not bypass and not bp,
         'bands': [{'freq': f, 'label': eq_label(f), 'db': b, 'applied_db': a}
                   for f, b, a in zip(EQ_FREQS, d['bands'], applied)],
         'range_db': EQ_RANGE_DB, 'preamp_db': preamp, 'preamp_auto': auto,
@@ -1920,6 +1930,244 @@ def lms_set(b):
 
 # --- display, IR, system ---------------------------------------------------------
 
+# --- Bluetooth headphones --------------------------------------------------------------
+#
+# The streamer is the A2DP *source*: bluez pairs and connects, bluez-alsa (bluealsa.service,
+# run with -p a2dp-source) turns the link into the ALSA PCM "bluealsa:DEV=<mac>,PROFILE=a2dp".
+# `streamer-config bt-watch` (streamer-bt.service) notices when the selected headphones
+# (BT_DEVICE in /etc/default/streamer-audio) are connected, writes their MAC to BT_ACTIVE and
+# re-runs streamer-audio-default.sh, which then ends the chain streamer_out -> EQ in the
+# headphones instead of the DAC (and back when they leave). Plan: docs/plans/bluetooth.md.
+
+MAC_RE = re.compile(r'^([0-9A-F]{2}:){5}[0-9A-F]{2}$')
+BT_SCAN_SECONDS = 12
+
+
+def bt_mac(mac):
+    mac = str(mac or '').strip().upper()
+    if not MAC_RE.match(mac):
+        raise UserError('That is not a Bluetooth address.')
+    return mac
+
+
+def bt_active():
+    try:
+        return bool(MAC_RE.match(BT_ACTIVE.read_text().split()[0].upper()))
+    except (OSError, IndexError):
+        return False
+
+
+def bt_installed():
+    return DRY or bool(shutil.which('bluetoothctl'))
+
+
+def bt_selected():
+    mac = audio_defaults().get('BT_DEVICE', '').upper()
+    return mac if MAC_RE.match(mac) else ''
+
+
+def parse_bt_devices(text):
+    """`bluetoothctl devices` -> [(MAC, name)]."""
+    out = []
+    for line in text.splitlines():
+        m = re.match(r'^Device\s+((?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2})\s+(.*)$', line.strip())
+        if m:
+            out.append((m.group(1).upper(), m.group(2).strip()))
+    return out
+
+
+def parse_bt_info(text):
+    """`bluetoothctl info <mac>` -> dict(name, paired, trusted, connected, audio)."""
+    d = {'name': '', 'paired': False, 'trusted': False, 'connected': False, 'audio': False, 'icon': ''}
+    for line in text.splitlines():
+        k, _, v = line.strip().partition(':')
+        v = v.strip()
+        if k in ('Name', 'Alias') and v and not d['name']:
+            d['name'] = v
+        elif k in ('Paired', 'Trusted', 'Connected'):
+            d[k.lower()] = v == 'yes'
+        elif k == 'Icon':
+            d['icon'] = v
+        elif k == 'UUID' and re.search(r'Audio Sink|0000110b-', v):
+            d['audio'] = True
+    if d['icon'].startswith('audio-'):
+        d['audio'] = True
+    return d
+
+
+def bt_info(mac):
+    rc, out = sh(['bluetoothctl', 'info', mac])
+    return parse_bt_info(out) if rc == 0 else None
+
+
+def bt_has_pcm(mac):
+    """bluez-alsa has the A2DP stream of this device (so ALSA can open it)."""
+    rc, out = sh(['bluealsa-cli', 'list-pcms'])
+    return rc == 0 and f"DEV_{mac.replace(':', '_')}/A2DPSRC" in out.upper()
+
+
+def bt_powered():
+    rc, out = sh(['bluetoothctl', 'show'])
+    return rc == 0 and 'Powered: yes' in out
+
+
+def bt_state():
+    if DRY:
+        return {'installed': True, 'powered': True, 'selected': '', 'active': False, 'paired': [],
+                'service': 'dry-run'}
+    st = {'installed': bt_installed(), 'powered': False, 'selected': bt_selected(), 'active': bt_active(),
+          'paired': [], 'service': ''}
+    if not st['installed']:
+        return st
+    rc, out = sh(['systemctl', 'is-active', 'streamer-bt'])
+    st['service'] = out.strip()
+    st['powered'] = bt_powered()
+    rc, out = sh(['bluetoothctl', 'devices', 'Paired'])
+    if rc != 0 or not out.strip():
+        rc, out = sh(['bluetoothctl', 'devices'])         # older bluetoothctl: filter by info
+    for mac, name in parse_bt_devices(out):
+        i = bt_info(mac)
+        if i and i['paired']:
+            st['paired'].append({'mac': mac, 'name': i['name'] or name, 'connected': i['connected'],
+                                 'trusted': i['trusted'], 'selected': mac == st['selected']})
+    return st
+
+
+def bt_check():
+    if not bt_installed():
+        raise UserError('Bluetooth is not installed: apt-get install bluez bluez-alsa-utils libasound2-plugin-bluez')
+
+
+def bt_scan(seconds=BT_SCAN_SECONDS):
+    """Look for audio devices (headphones in pairing mode) for a few seconds."""
+    bt_check()
+    if DRY:
+        return []
+    sh(['bluetoothctl', 'power', 'on'], mutate=True)
+    sh(['bluetoothctl', '--timeout', str(int(seconds)), 'scan', 'on'], timeout=int(seconds) + 10, mutate=True)
+    rc, out = sh(['bluetoothctl', 'devices'])
+    found = []
+    paired = {p['mac'] for p in bt_state()['paired']}
+    for mac, name in parse_bt_devices(out):
+        if mac in paired:
+            continue
+        i = bt_info(mac)
+        # unnamed devices show their MAC as the name: those are not headphones
+        if i and i['audio'] and i['name'] and i['name'].replace('-', ':').upper() != mac:
+            found.append({'mac': mac, 'name': i['name']})
+    return found
+
+
+def bt_pair(mac):
+    """Pair, trust and connect; the headphones must be in pairing mode (and just scanned)."""
+    mac = bt_mac(mac)
+    bt_check()
+    sh(['bluetoothctl', 'power', 'on'], mutate=True)
+    sh(['bluetoothctl', 'pairable', 'on'], mutate=True)
+    i = bt_info(mac)
+    if i is None:
+        raise UserError('The headphones are not known to Bluetooth yet. Put them in pairing mode and search again.')
+    if not i['paired']:
+        rc, out = sh(['bluetoothctl', '--agent', 'NoInputNoOutput', 'pair', mac], timeout=40, mutate=True)
+        if rc != 0 and 'AlreadyExists' not in out:
+            raise UserError('Pairing failed (are the headphones in pairing mode?): ' + out.splitlines()[-1][:120]
+                            if out else 'Pairing failed.')
+    sh(['bluetoothctl', 'trust', mac], mutate=True)
+    with state_lock:
+        write_audio_default('BT_DEVICE', mac)         # the newest pairing is the one used
+    rc, out = sh(['bluetoothctl', 'connect', mac], timeout=30, mutate=True)
+    name = (bt_info(mac) or {}).get('name') or mac
+    if rc != 0:
+        return f'Paired with {name}, but connecting failed: {out.splitlines()[-1][:120] if out else ""}. ' \
+               'Switch the headphones on near the streamer; it connects by itself.'
+    return f'Paired and connected: {name}. The players switch to the headphones in a few seconds.'
+
+
+def bt_select(mac):
+    mac = bt_mac(mac)
+    bt_check()
+    with state_lock:
+        write_audio_default('BT_DEVICE', mac)
+    sh(['bluetoothctl', 'trust', mac], mutate=True)
+    background(['bluetoothctl', 'connect', mac])
+    return 'Selected. Connecting; the sound moves over once they are connected.'
+
+
+def bt_connect(on):
+    mac = bt_selected()
+    if not mac:
+        raise UserError('No headphones selected.')
+    if on:
+        rc, out = sh(['bluetoothctl', 'connect', mac], timeout=30, mutate=True)
+        if rc != 0:
+            raise UserError('Could not connect: ' + (out.splitlines()[-1][:120] if out else 'no answer') +
+                            '. Are the headphones on and in range?')
+        return 'Connected.'
+    sh(['bluetoothctl', 'disconnect', mac], timeout=15, mutate=True)
+    return 'Disconnected. The sound goes back to the DAC.'
+
+
+def bt_forget(mac):
+    mac = bt_mac(mac)
+    bt_check()
+    sh(['bluetoothctl', 'remove', mac], mutate=True)
+    if bt_selected() == mac:
+        with state_lock:
+            write_audio_default('BT_DEVICE', '')
+    return 'Forgotten.'
+
+
+def bt_marker():
+    try:
+        return BT_ACTIVE.read_text().split()[0].upper()
+    except (OSError, IndexError):
+        return None
+
+
+def bt_set_marker(mac):
+    """Write or remove BT_ACTIVE; True when it changed."""
+    try:
+        old = BT_ACTIVE.read_text().strip()
+    except OSError:
+        old = ''
+    if (mac or '') == old:
+        return False
+    if mac:
+        BT_ACTIVE.write_text(mac + '\n')
+    else:
+        BT_ACTIVE.unlink(missing_ok=True)
+    return True
+
+
+def bt_watch():
+    """Service loop: follow the selected headphones' connection and switch the audio chain."""
+    log('bt-watch: started')
+    gone = seen = 0
+    last_try = 0.0
+    while True:
+        try:
+            mac = bt_selected()
+            ok = False
+            if mac:
+                i = bt_info(mac)
+                ok = bool(i and i['connected'] and bt_has_pcm(mac))
+                if not ok and i is not None and not (i['connected']) and time.time() - last_try > 45 and not bt_active():
+                    # trusted headphones normally reconnect themselves; a gentle nudge now and then
+                    last_try = time.time()
+                    sh(['bluetoothctl', '--timeout', '8', 'connect', mac], timeout=15, mutate=True)
+            seen = seen + 1 if ok else 0
+            gone = 0 if ok else gone + 1
+            # two good polls to switch over, three bad ones to switch back (no flapping)
+            want = mac if (ok and seen >= 2) else (None if (not mac or gone >= 3) else bt_marker())
+            if bt_set_marker(want):
+                log(f'bt-watch: headphones {"connected: " + want if want else "gone"}; switching the audio chain')
+                sh(['bash', AUDIO_SCRIPT, 'reload'], timeout=120, mutate=True)
+                sh(['systemctl', 'start', '--no-block', 'streamer-eq-restore.service'], mutate=True)
+        except Exception as exc:
+            log(f'bt-watch: {type(exc).__name__}: {exc}')
+        time.sleep(2)
+
+
 def display_state():
     cfg = load_json(DISPLAY_CONFIG, {})
     return {'flip': bool(cfg.get('flip', False)), 'idle_clear_seconds': int(cfg.get('idle_clear_seconds', 180))}
@@ -2082,7 +2330,7 @@ def full_state():
         'wifi_system': [s for s in system_ssids if s not in [x['ssid'] for x in saved]],
         'ip': d['ip'], 'hotspot_available': bool(DRY or shutil.which('hostapd')),
         'audio': audio_state(), 'spotify': spotify_state(), 'lms': lms_state(), 'display': display_state(),
-        'ir': ir_state(), 'system': system_state(), 'eq': dict(eq_state(), camilladsp_installed=cdsp_installed()),
+        'ir': ir_state(), 'bluetooth': bt_state(), 'system': system_state(), 'eq': dict(eq_state(), camilladsp_installed=cdsp_installed()),
     }
 
 
@@ -2289,6 +2537,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                b.get('level_db', -15))
         elif route == 'room/measure/stop':
             msg = room_measure_stop()
+        elif route == 'bt/scan':
+            return self._send(200, {'ok': True, 'found': bt_scan()})
+        elif route == 'bt/pair':
+            msg = bt_pair(b.get('mac'))
+        elif route == 'bt/select':
+            msg = bt_select(b.get('mac'))
+        elif route == 'bt/connect':
+            msg = bt_connect(bool(b.get('on')))
+        elif route == 'bt/forget':
+            msg = bt_forget(b.get('mac'))
         elif route == 'spotify/key':
             msg = spotify_set_key(b.get('key'))
         elif route in ('player/name', 'spotify/name'):
@@ -2395,6 +2653,21 @@ def cli(argv):
             print(msg)
         elif cmd == 'room':
             print(room_enable(argv[1] == 'on'))
+        elif cmd == 'bt-state':
+            print(json.dumps(bt_state()))
+        elif cmd == 'bt-scan':
+            for f in bt_scan():
+                print(f['mac'], f['name'])
+        elif cmd == 'bt-pair':
+            print(bt_pair(argv[1]))
+        elif cmd == 'bt-select':
+            print(bt_select(argv[1]))
+        elif cmd == 'bt-connect':
+            print(bt_connect(argv[1] != 'off'))
+        elif cmd == 'bt-forget':
+            print(bt_forget(argv[1]))
+        elif cmd == 'bt-watch':
+            bt_watch()
         else:
             print(__doc__)
             return 2
