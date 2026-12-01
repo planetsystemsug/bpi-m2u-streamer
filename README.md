@@ -442,6 +442,15 @@ bash deploy/install_bootsplash.sh     # quiet boot + splash; reboot afterwards
 
 The panel is described by `overlay/bpi-m2u-ili9486.dts` (install steps above; the deploy scripts never touch it). The `bgr;` property is required: this panel is wired BGR, and without it red and blue are swapped (a pure-red frame, `0xF800` in RGB565, shows blue). The framebuffer reports standard RGB565, so the app and the C converter need no channel swap. After changing the overlay, recompile the `.dtbo` and reboot.
 
+**Kernel 6.18 and newer: blacklist the DRM driver.** These kernels also ship the DRM driver `ili9486` (`drivers/gpu/drm/tiny`). It binds to the same `ilitek,ili9486` node before `fb_ili9486`, gives `/dev/fb0` the name `ili9486drmfb`, fails with SPI timeouts (`error -110`) and leaves the panel plain white. Keep it out so that the `fbtft` driver binds:
+
+```sh
+echo 'blacklist ili9486' > /etc/modprobe.d/blacklist-ili9486-drm.conf
+reboot
+```
+
+Check with `cat /sys/class/graphics/fb0/name`: it must read `fb_ili9486`, which `deploy_music_display.sh` also requires.
+
 ### Touch play/pause button
 
 The panel shield's XPT2046/ADS7846 touch controller is used from the display app, not from the kernel's `ads7846` driver: its pen interrupt is on PI20 (header pin 11), which has no interrupt function on this SoC, and its natural chip select (SPI0 CS1 = PC24) belongs to the eMMC. Instead the overlay declares a plain `spidev` device at CS1 (`/dev/spidev0.1`, module loaded via `modules-load.d/spidev.conf`), and `music_display.py` switches PH24 (header pin 26, the shield's CE1) as chip select, polls PI20 for finger-down and reads the chip over SPI.

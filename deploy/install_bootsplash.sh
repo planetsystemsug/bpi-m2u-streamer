@@ -102,62 +102,6 @@ with open(path, "w", encoding="utf-8") as f:
     f.writelines(result)
 PY
 
-# Add idle timeout for stopped and paused playback
-python3 - "$APP" <<'PY'
-import pathlib
-import re
-import sys
-
-path = pathlib.Path(sys.argv[1])
-source = path.read_text()
-
-marker = "# BPI_IDLE_CLEAR_300"
-if marker in source:
-    print("Idle timeout already installed.")
-    raise SystemExit(0)
-
-target = "state = str(snapshot.get('state', 'stop')).lower()"
-if source.count(target) != 1:
-    raise SystemExit("ERROR: Could not uniquely locate MPD state assignment.")
-
-if not re.search(r"^import time\s*$", source, re.M):
-    source = "import time\n" + source
-
-if not re.search(r"^from PIL import .*\\bImage\\b", source, re.M):
-    source = "from PIL import Image\n" + source
-
-block = '''state = str(snapshot.get('state', 'stop')).lower()
-        # BPI_IDLE_CLEAR_300
-        if not hasattr(main, "_idle_since"):
-            main._idle_since = None
-            main._idle_screen_cleared = False
-
-        idle_clear_seconds = max(0.0, float(cfg.get("idle_clear_seconds", 300)))
-
-        if state in ("stop", "pause"):
-            if main._idle_since is None:
-                main._idle_since = time.monotonic()
-                main._idle_screen_cleared = False
-
-            if (
-                idle_clear_seconds > 0
-                and not main._idle_screen_cleared
-                and time.monotonic() - main._idle_since >= idle_clear_seconds
-            ):
-                fb.show(Image.new("RGB", (WIDTH, HEIGHT), "#000000"))
-                main._idle_screen_cleared = True
-                print("Display cleared after idle timeout", flush=True)
-        else:
-            main._idle_since = None
-            main._idle_screen_cleared = False'''
-
-source = source.replace(target, block, 1)
-
-compile(source, str(path), "exec")
-path.write_text(source)
-print("Installed 300-second stop/pause idle timeout.")
-PY
-
 # Create graphical boot splash
 cat > "$SPLASH" <<'PY'
 #!/usr/bin/python3
@@ -267,7 +211,6 @@ systemctl daemon-reload
 # Display configuration summary
 echo
 echo "===== INSTALLATION COMPLETE ====="
-echo "Idle timeout:       300 seconds (stop + pause)"
 echo "Boot splash:        $SPLASH"
 echo "Splash service:     $SPLASH_SERVICE"
 echo "Console:            serial only"
