@@ -866,7 +866,7 @@ def touch_thread(cfg):
                     if touch_state['menu']:
                         ui_events.put(('tap', px, py))
                         wake.set()
-                    elif touch_state['visible'] and px < MENU_HIT_W and py < MENU_HIT_H:
+                    elif touch_state['visible'] and MENU_HIT_X0 <= px < MENU_HIT_X1 and py < MENU_HIT_H:
                         ui_events.put(('open',))
                         wake.set()
                     elif (touch_state['visible'] and abs(px - BTN_CX) <= BTN_HIT
@@ -880,13 +880,13 @@ def touch_thread(cfg):
 
 
 # --- Setup menu (touch + IR remote) -------------------------------------------
-# Opened by a tap on the header (left) or the remote's "menu" key. Everything it
+# Opened by a tap on the header (centre) or the remote's "menu" key. Everything it
 # does goes through /usr/local/bin/streamer-config, the same code the web UI uses.
 CTL_SOCKET = '/run/music-display.sock'        # streamer-ir sends menu keys here
 MENU_FLAG = '/run/music-display-menu'         # exists while the menu is open (streamer-ir looks at it)
 STREAMER_CONFIG = '/usr/local/bin/streamer-config'
 MENU_TIMEOUT = 90.0                           # close after this long without input
-MENU_HIT_W, MENU_HIT_H = 200, 44              # tap area in the header that opens the menu
+MENU_HIT_X0, MENU_HIT_X1, MENU_HIT_H = 180, 300, 44   # tap area in the header (centre) that opens the menu
 ui_events = queue.Queue()
 
 
@@ -1282,13 +1282,13 @@ def render(snapshot, art, now):
     # Header
     d.ellipse((16, 17, 24, 25), fill='#68D4B0')
     for bar in range(3):                          # menu icon (tap the header to open the menu)
-        d.rectangle((150, 15 + bar * 4, 164, 16 + bar * 4), fill='#91A8BA')
+        d.rectangle((233, 15 + bar * 4, 247, 16 + bar * 4), fill='#91A8BA')   # centred
     d.text((32, 14), 'NOW PLAYING', font=f_header, fill='#DDE7F2')
     if bt_active():                               # Bluetooth headphones are the output
         for dx in (0, 1):                         # headband (arc) + two ear cups
-            d.arc((122 + dx, 12 + dx, 142 - dx, 32 - dx), 180, 360, fill='#68D4B0')
-        d.rounded_rectangle((120, 22, 125, 31), radius=2, fill='#68D4B0')
-        d.rounded_rectangle((139, 22, 144, 31), radius=2, fill='#68D4B0')
+            d.arc((152 + dx, 12 + dx, 172 - dx, 32 - dx), 180, 360, fill='#68D4B0')
+        d.rounded_rectangle((150, 22, 155, 31), radius=2, fill='#68D4B0')
+        d.rounded_rectangle((169, 22, 174, 31), radius=2, fill='#68D4B0')
     source = str(snapshot.get('source') or 'STREAMER').upper()
     source = source[:18]
     source_w = d.textbbox((0, 0), source, font=f_small)[2]
@@ -1297,7 +1297,7 @@ def render(snapshot, art, now):
     fmt = str(snapshot.get('format') or '')[:22]    # e.g. "FLAC 96/24 > 192k", left of the source pill
     if fmt:
         fmt_w = d.textbbox((0, 0), fmt, font=f_small)[2]
-        d.text((max(176, WIDTH - source_w - 42 - fmt_w), 16), fmt, font=f_small, fill='#68D4B0')
+        d.text((max(262, WIDTH - source_w - 42 - fmt_w), 16), fmt, font=f_small, fill='#68D4B0')
 
     # Album artwork
     artwork = art.copy() if art is not None else placeholder_art(190)
