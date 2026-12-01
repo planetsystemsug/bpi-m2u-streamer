@@ -1,0 +1,11 @@
+[Unit]
+Description=Rescan the MPD library after the music disk is mounted
+# Pulled in by the mnt-music_library.mount.d/10-rescan.conf drop-in on every mount.
+# After=mpd.service: if MPD is starting (its start may be what triggered the
+# automount), wait for it instead of hitting mpd.socket mid-start.
+After=mnt-music_library.mount mpd.service
+
+[Service]
+Type=oneshot
+# "-": a failed update (MPD not running) must not mark anything failed.
+ExecStart=-/usr/bin/mpc update

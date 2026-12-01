@@ -175,7 +175,7 @@ Soloist builds expire 90 days after their build date (exit code 10). `streamer-s
 | `systemd/streamer-eq-restore.service` | `/etc/systemd/system/` | Oneshot at boot (and after a card switch): creates the shared EQ controls file and re-applies `/etc/streamer-eq.json` (bands, preamp) |
 | `udev/99-usb-audio.rules` | `/etc/udev/rules.d/` | Runs the script on sound-card add/remove events |
 | `mpd/mpd.conf` | `/etc/mpd.conf` | Music dir `/mnt/music_library`, bound to 0.0.0.0; includes the generated `/etc/mpd_local.conf` (`soxr` resampler, ALSA output: shared = `streamer_out` (alsaequal EQ or the CamillaDSP loopback, then `dmixer`) at `AUDIO_RATE`, exclusive = `streamer_hw` at the track's rate) |
-| `systemd/mnt-music_library.mount.d/10-rescan.conf` | `/etc/systemd/system/mnt-music_library.mount.d/` | Runs `mpc update` after every mount of the music library |
+| `systemd/mnt-music_library.mount.d/10-rescan.conf`<br>`systemd/streamer-library-rescan.service` | `/etc/systemd/system/mnt-music_library.mount.d/`<br>`/etc/systemd/system/` | Every mount of the music library pulls in the oneshot, which runs `mpc update` (a mount unit cannot run commands itself) |
 | `systemd/mpd.service.d/10-after-audio-default.conf` | `/etc/systemd/system/mpd.service.d/` | Orders MPD after the audio-default scan |
 | `systemd/mpd.service.d/20-volume.conf` | `/etc/systemd/system/mpd.service.d/` | Sets MPD's software volume to 85% on every start (MPD only saves it on a clean shutdown, so it came back at 100% after a power-off) |
 | `overlay/bpi-m2u-ili9486.dts` | `/boot/overlay-user/` (compiled to `.dtbo`) | Device tree overlay for the ILI9486 SPI panel (spi0, rotate 90, `bgr`) and its touch controller (spidev at CS1); enabled with `user_overlays=bpi-m2u-ili9486` in `/boot/armbianEnv.txt` |
@@ -304,7 +304,7 @@ Notes:
 
 ## Local music
 
-The music library is mounted at `/mnt/music_library`. Use `nofail,x-systemd.automount` in its fstab entry so a missing disk does not block boot.
+The music library is mounted at `/mnt/music_library`. Use `nofail,x-systemd.automount,x-systemd.device-timeout=5s` in its fstab entry so a missing disk does not block boot. Without the device timeout, any access to the mount point waits for the disk indefinitely, and MPD hangs in its start job until systemd kills it after 90 s, over and over.
 
 The files carry no tags of their own. Artist and album come from the folder structure (`<Artist>/<Album>/track.flac`) via a tagging pass:
 
@@ -315,7 +315,7 @@ mpc update
 
 Re-run it after copying new music into the library. Album art is picked up from `cover.jpg` in each album folder (MPD's default `album_art_names`).
 
-When the library is mounted, systemd runs `mpc update` through the drop-in in `systemd/mnt-music_library.mount.d/`, so new music shows up without manual rescans. With `x-systemd.automount` the mount activates on first access, which MPD's periodic scan of its music dir triggers.
+When the library is mounted, the drop-in in `systemd/mnt-music_library.mount.d/` starts `streamer-library-rescan.service`, which runs `mpc update`, so new music shows up without manual rescans. With `x-systemd.automount` the mount activates on first access, which MPD's periodic scan of its music dir triggers.
 
 ## Qobuz (optional, experimental)
 
