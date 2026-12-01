@@ -1367,7 +1367,7 @@ def main():
     screen_cleared = False
     idle_logo = None
     idle_x = idle_y = 0.0
-    idle_vx, idle_vy = 42.0, 30.0
+    idle_vx, idle_vy = 18.0, 13.0
     idle_last_frame = 0.0
     running = True
     threading.Thread(target=touch_thread, args=(cfg,), daemon=True).start()
