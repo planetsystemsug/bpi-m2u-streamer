@@ -968,6 +968,7 @@ class Menu:
             ('Info: address and PIN', lambda: self.push(self.info_page())),
             ('Audio output', lambda: self.push(self.audio_page())),
             ('Sound (EQ preset)', lambda: self.push(self.sound_page())),
+            *self.headphone_rows(),
             ('Flip display 180°', self.flip),
             ('Setup hotspot', lambda: self.push(self.hotspot_page())),
             ('Reboot', lambda: self.push(self.confirm_page('Reboot', 'reboot'))),
@@ -1001,6 +1002,22 @@ class Menu:
             label = ('• ' if data['choice'] == c['id'] else '') + c['name'][:30] + (' (USB)' if c['usb'] else '')
             rows.append((label, lambda cid=c['id']: self.set_audio(cid)))
         return {'title': 'Audio output', 'index': 0, 'rows': rows}
+
+    def headphone_rows(self):
+        # Only when headphones are paired and selected: one row that flips between them and the DAC.
+        bt = streamer_json('bt-state') or {}
+        if not (bt.get('installed') and bt.get('selected')):
+            return []
+        name = next((d['name'] for d in bt.get('paired', []) if d['mac'] == bt['selected']), 'headphones')[:24]
+        if bt.get('active'):
+            return [('Headphones off (' + name + ')', lambda: self.set_headphones(False))]
+        return [('Connect ' + name, lambda: self.set_headphones(True))]
+
+    def set_headphones(self, on):
+        self.say('Connecting headphones...' if on else 'Back to the DAC...')
+        self.run_bg([STREAMER_CONFIG, 'bt-connect', 'on' if on else 'off'])
+        self.stack = self.stack[:1]
+        self.dirty = True
 
     def sound_page(self):
         eq = streamer_json('eq-state')
@@ -1219,6 +1236,11 @@ def fmt_time(seconds):
     return f'{seconds // 60}:{seconds % 60:02d}'
 
 
+def bt_active():
+    """streamer-bt-watch writes this file while Bluetooth headphones are the audio output."""
+    return os.path.exists('/run/streamer-bt-active')
+
+
 def render(snapshot, art, now):
     im = Image.new('RGB', (WIDTH, HEIGHT), '#0B111A')
     d = ImageDraw.Draw(im)
@@ -1234,6 +1256,11 @@ def render(snapshot, art, now):
     for bar in range(3):                          # menu icon (tap the header to open the menu)
         d.rectangle((150, 15 + bar * 4, 164, 16 + bar * 4), fill='#91A8BA')
     d.text((32, 14), 'NOW PLAYING', font=f_header, fill='#DDE7F2')
+    if bt_active():                               # Bluetooth headphones are the output
+        for dx in (0, 1):                         # headband (arc) + two ear cups
+            d.arc((122 + dx, 12 + dx, 142 - dx, 32 - dx), 180, 360, fill='#68D4B0')
+        d.rounded_rectangle((120, 22, 125, 31), radius=2, fill='#68D4B0')
+        d.rounded_rectangle((139, 22, 144, 31), radius=2, fill='#68D4B0')
     source = str(snapshot.get('source') or 'STREAMER').upper()
     source = source[:18]
     source_w = d.textbbox((0, 0), source, font=f_small)[2]
@@ -1460,7 +1487,7 @@ def main():
             render_key = (
                 snapshot.get('track_key'), state, snapshot.get('source'), snapshot.get('format'),
                 snapshot.get('title'), snapshot.get('artist'), snapshot.get('album'),
-                bool(art), position_bucket,
+                bool(art), position_bucket, bt_active(),
             )
 
             if render_key != last_render_key:

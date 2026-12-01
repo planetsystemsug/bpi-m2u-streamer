@@ -21,8 +21,9 @@ Config (/etc/streamer-ir.json):
     "keys": {"0x45": "play_pause", ...}  scancode -> action
   }
 Actions: play_pause, play, pause, stop, next, prev, next_artist, prev_artist,
-vol_up, vol_down, mute, source, menu, room_eq.
+vol_up, vol_down, mute, source, menu, room_eq, headphones.
 "room_eq" switches the room EQ (REW filters in CamillaDSP) on/off, whatever plays.
+"headphones" switches between the Bluetooth headphones and the DAC (connect / disconnect).
 "menu" opens the setup menu on the display (music-display). While it is open the
 keys steer the menu instead of the players: prev_artist/next_artist = up/down,
 play_pause/next = OK, prev = back, source/menu = close; volume and mute still work.
@@ -333,6 +334,10 @@ def do_action(action, cfg):
     if action == 'room_eq':
         log('action room_eq -> streamer-config room-eq toggle')
         run([STREAMER_CONFIG, 'room-eq', 'toggle'])
+        return
+    if action == 'headphones':
+        log('action headphones -> streamer-config bt-toggle')
+        run([STREAMER_CONFIG, 'bt-toggle'])
         return
     target = active_source()
     spotify = target == 'spotify'

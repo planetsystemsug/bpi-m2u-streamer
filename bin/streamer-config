@@ -27,6 +27,7 @@
   streamer-config bt-state                       JSON: Bluetooth headphones (paired, selected, in use)
   streamer-config bt-scan                        look for headphones in pairing mode (12 s)
   streamer-config bt-pair <mac>                  pair + trust + connect (and select) headphones
+  streamer-config bt-toggle                      headphones <-> DAC (the remote's headphones key)
   streamer-config bt-select <mac> | bt-connect on|off | bt-forget <mac>
   streamer-config bt-watch                       service loop: switch the audio chain to connected headphones
 
@@ -115,7 +116,7 @@ MEASURE_DIR = STATE_DIR / 'measure'
 SERVICES = ['mpd', 'soloist', 'squeezelite', 'music-display', 'streamer-ir', 'streamer-pulseaudio',
             'streamer-source-event', 'avahi-daemon', 'camilladsp', 'streamer-config']
 IR_ACTIONS = ['play_pause', 'play', 'pause', 'stop', 'next', 'prev', 'next_artist', 'prev_artist',
-              'vol_up', 'vol_down', 'mute', 'source', 'menu', 'room_eq']
+              'vol_up', 'vol_down', 'mute', 'source', 'menu', 'room_eq', 'headphones']
 
 state_lock = threading.RLock()
 activity = {'t': time.time()}
@@ -2687,6 +2688,8 @@ def cli(argv):
             print(bt_select(argv[1]))
         elif cmd == 'bt-connect':
             print(bt_connect(argv[1] != 'off'))
+        elif cmd == 'bt-toggle':
+            print(bt_connect(not (bt_active() and not bt_hold())))
         elif cmd == 'bt-forget':
             print(bt_forget(argv[1]))
         elif cmd == 'bt-watch':

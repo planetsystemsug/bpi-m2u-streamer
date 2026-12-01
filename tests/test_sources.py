@@ -492,6 +492,13 @@ class IrTest(unittest.TestCase):
         self.ir.do_action('room_eq', {'volume_step': 5})
         self.assertEqual(ran, [[self.ir.STREAMER_CONFIG, 'room-eq', 'toggle']])
 
+    def test_headphones_key(self):
+        ran = []
+        self.ir.run = lambda args: ran.append(args)
+        self.ir.active_source = lambda *a: 'mpd'
+        self.ir.do_action('headphones', {'volume_step': 5})
+        self.assertEqual(ran, [[self.ir.STREAMER_CONFIG, 'bt-toggle']])
+
 
 class ConfigTest(unittest.TestCase):
     def setUp(self):
