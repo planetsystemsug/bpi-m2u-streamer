@@ -1236,6 +1236,34 @@ def fmt_time(seconds):
     return f'{seconds // 60}:{seconds % 60:02d}'
 
 
+SCREENSAVER_PNG = '/opt/music-display/screensaver.png'
+
+
+def load_screensaver():
+    """The bouncing idle picture: screensaver.png (pure black background, so it blends into the
+    black frame), else the circular BPi M2U logo from the boot splash, else a plain dot."""
+    try:
+        im = Image.open(SCREENSAVER_PNG).convert('RGB')
+        im.thumbnail((WIDTH // 2, HEIGHT * 2 // 3), Image.Resampling.LANCZOS)
+        return im
+    except Exception as exc:
+        print(f'No screensaver picture ({exc}); using the logo', flush=True)
+    try:
+        from boot_splash import create_splash
+        logo = create_splash().crop((110, 42, 370, 302)).convert('RGB')
+        mask = Image.new('L', (260, 260), 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, 259, 259), fill=255)
+        out = Image.new('RGB', (260, 260), '#000000')
+        out.paste(logo, (0, 0), mask)
+        out.thumbnail((96, 96), Image.Resampling.LANCZOS)
+        return out
+    except Exception as exc:
+        print(f'No boot splash ({exc}); using a dot', flush=True)
+    dot = Image.new('RGB', (40, 40), '#000000')
+    ImageDraw.Draw(dot).ellipse((8, 8, 32, 32), fill='#68D4B0')
+    return dot
+
+
 def bt_active():
     """streamer-bt-watch writes this file while Bluetooth headphones are the audio output."""
     return os.path.exists('/run/streamer-bt-active')
@@ -1414,21 +1442,7 @@ def main():
                 # Animate the boot logo after the configured idle timeout.
                 if now - idle_since >= idle_clear_seconds:
                     if not screen_cleared:
-                        from boot_splash import create_splash
-
-                        # Extract the original circular BPi M2U artwork.
-                        splash = create_splash()
-                        logo_crop = splash.crop((110, 42, 370, 302)).convert('RGB')
-
-                        # Mask the square crop into a circle.
-                        logo_mask = Image.new('L', (260, 260), 0)
-                        ImageDraw.Draw(logo_mask).ellipse(
-                            (0, 0, 259, 259), fill=255
-                        )
-
-                        idle_logo = Image.new('RGB', (260, 260), '#000000')
-                        idle_logo.paste(logo_crop, (0, 0), logo_mask)
-                        idle_logo.thumbnail((96, 96), Image.Resampling.LANCZOS)
+                        idle_logo = load_screensaver()
 
                         idle_x = (WIDTH - idle_logo.width) / 2
                         idle_y = (HEIGHT - idle_logo.height) / 2
@@ -1508,6 +1522,9 @@ PYAPP
 
 chmod 0755 "$APP"
 chmod 0644 "$LIB" "$SRC"
+# Idle screensaver picture (next to this script in the repo); without it the app falls back to the logo.
+SS_SRC="$(dirname "$(readlink -f "$0")")/screensaver.png"
+if [[ -r "$SS_SRC" ]]; then install -m 0644 "$SS_SRC" /opt/music-display/screensaver.png; fi
 
 # Disable the framebuffer-console cursor, which otherwise remains visible over fb0.
 # ExecStartPre reapplies this after fbcon initialization on every service start.
@@ -1659,6 +1676,6 @@ echo
 echo "Spotify/LMS: state is written to /var/lib/music-display/{spotify,lms}.json by"
 echo "/usr/local/bin/streamer-source-event (source arbiter)."
 echo
-echo "Idle behaviour: pause/stop = circular 96x96 BPi M2U logo bouncing on black after configured timeout (default 180s)."
+echo "Idle behaviour: pause/stop = screensaver picture (or the BPi M2U logo) bouncing on black after the configured timeout (default 180s)."
 echo "Animation cadence: approximately 2.5 FPS; normal display is restored when playback resumes."
 echo "The working FBTFT overlay, SPI, GPIO and kernel driver were not modified."
