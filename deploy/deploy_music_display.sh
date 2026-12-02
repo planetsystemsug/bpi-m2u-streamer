@@ -970,6 +970,7 @@ class Menu:
             ('Sound (EQ preset)', lambda: self.push(self.sound_page())),
             *self.headphone_rows(),
             ('Flip display 180°', self.flip),
+            *self.wifi_rows(),
             ('Setup hotspot', lambda: self.push(self.hotspot_page())),
             ('Reboot', lambda: self.push(self.confirm_page('Reboot', 'reboot'))),
             ('Power off', lambda: self.push(self.confirm_page('Power off', 'poweroff'))),
@@ -1012,6 +1013,21 @@ class Menu:
         if bt.get('active'):
             return [('Headphones off (' + name + ')', lambda: self.set_headphones(False))]
         return [('Connect ' + name, lambda: self.set_headphones(True))]
+
+    def wifi_rows(self):
+        # One row: Wi-Fi shares the radio with Bluetooth, so the user can switch it off (needs Ethernet).
+        wifi = (streamer_json('info') or {}).get('wifi') or {}
+        if not wifi.get('present'):
+            return []
+        if wifi.get('enabled'):
+            return [('Wi-Fi off (needs Ethernet)', lambda: self.set_wifi(False))]
+        return [('Wi-Fi on', lambda: self.set_wifi(True))]
+
+    def set_wifi(self, on):
+        self.say('Wi-Fi on...' if on else 'Wi-Fi off...')
+        self.run_bg([STREAMER_CONFIG, 'wifi', 'on' if on else 'off'])
+        self.stack = self.stack[:1]
+        self.dirty = True
 
     def set_headphones(self, on):
         self.say('Connecting headphones...' if on else 'Back to the DAC...')
@@ -1269,6 +1285,14 @@ def bt_active():
     return os.path.exists('/run/streamer-bt-active')
 
 
+def bt_codec():
+    """Codec of the Bluetooth stream (SBC/LDAC), written by streamer-config bt-watch; '' if unknown."""
+    try:
+        return open('/run/streamer-bt-codec').read().strip()[:6]
+    except OSError:
+        return ''
+
+
 def render(snapshot, art, now):
     im = Image.new('RGB', (WIDTH, HEIGHT), '#0B111A')
     d = ImageDraw.Draw(im)
@@ -1289,6 +1313,9 @@ def render(snapshot, art, now):
             d.arc((152 + dx, 12 + dx, 172 - dx, 32 - dx), 180, 360, fill='#68D4B0')
         d.rounded_rectangle((150, 22, 155, 31), radius=2, fill='#68D4B0')
         d.rounded_rectangle((169, 22, 174, 31), radius=2, fill='#68D4B0')
+        codec = bt_codec()                        # SBC or LDAC, right of the icon
+        if codec:
+            d.text((181, 16), codec, font=f_small, fill='#68D4B0' if codec == 'LDAC' else '#91A8BA')
     source = str(snapshot.get('source') or 'STREAMER').upper()
     source = source[:18]
     source_w = d.textbbox((0, 0), source, font=f_small)[2]
@@ -1501,7 +1528,7 @@ def main():
             render_key = (
                 snapshot.get('track_key'), state, snapshot.get('source'), snapshot.get('format'),
                 snapshot.get('title'), snapshot.get('artist'), snapshot.get('album'),
-                bool(art), position_bucket, bt_active(),
+                bool(art), position_bucket, bt_active(), bt_codec(),
             )
 
             if render_key != last_render_key:

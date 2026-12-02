@@ -51,11 +51,25 @@ are seen off and on again.
 
 ## LDAC (2026-12-02)
 
-bluealsa 4.3.1 (Debian trixie, BlueZ 5.82) supports LDAC out of the box. The drop-in
-`10-source-only.conf` now runs `bluealsa -S -p a2dp-source --a2dp-volume -c LDAC --ldac-quality=high`.
+bluealsa 4.3.1 (Debian trixie, BlueZ 5.82) supports LDAC out of the box (`-c LDAC --ldac-quality=high`).
 Verified on the test box with Moondrop Golden Ages 2: `bluealsa-cli status` lists
-`A2DP-source : SBC LDAC`; during playback the PCM was running, S32_LE, 2 ch, 48000 Hz, available
-codecs SBC and LDAC, selected LDAC. Other headphones work the same if they advertise LDAC; the
-rest stay on SBC. On the test box the change had been made in a separate
-`bluealsa.service.d/override.conf`; it is now in the repo file, so that extra drop-in is redundant
-(harmless: same command line).
+`A2DP-source : SBC LDAC`; during playback the PCM was running, S32_LE, 2 ch, 48000 Hz, selected LDAC.
+
+**Wi-Fi coexistence.** With wlan0 associated, LDAC high played one second of sound and one second of
+silence, although Ethernet was up and preferred (metric 100 vs 600). `ip link set wlan0 down` cured it.
+Cause: one 2.4 GHz radio for Wi-Fi and Bluetooth on the AP6212. Fix: `streamer-config bluealsa-exec`
+(the ExecStart of bluealsa) offers LDAC only while the Wi-Fi radio is idle (`operstate` of wlan0 is not
+`up`); `bt-watch` restarts bluealsa when that state has disagreed with the offered codecs for 15 s (at
+most once a minute). Changing the codec of a live link with `bluealsa-cli codec` was tried first: BlueZ
+answered "Resource temporarily unavailable" and the headphones disconnected, so it is not used.
+Wi-Fi off/on: `streamer-config wifi on|off`, display menu row, web UI Network tab. Off is stored in
+`/var/lib/streamer-config/wifi-off`, enforced by the watchdog, refused without an Ethernet address, and
+cleared when the box is offline for `offline_seconds` or Wi-Fi settings are saved. Hotspot and scan
+refuse while it is off. Not verified: the display menu row on a panel; the stutter with SBC on Wi-Fi
+(SBC at 330 kbit/s should be fine; not listened to).
+
+**Parked (2026-12-02).** Testing afterwards showed that with Wi-Fi up Bluetooth did not work properly
+even with SBC only, so the SBC-while-Wi-Fi policy does not rescue Wi-Fi use on this board. Decision:
+leave it; headphones need Ethernet with Wi-Fi off here. Revisit on a newer board (combo chip) or with a
+USB Bluetooth dongle. The policy code stays in (harmless when Wi-Fi is off).
+

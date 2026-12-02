@@ -366,6 +366,9 @@ pulse_sink_for() {
     else
         printf 'load-module module-alsa-sink device=%s sink_name=soloist-sink rate=%s format=%s channels=2\n' \
             "$SHARED_PCM" "$3" "$(pulse_fmt "$2")"
+        # A Bluetooth stream (bluealsa) takes one client only: Pulse must close it when idle,
+        # or MPD and squeezelite get "Device or resource busy". dmix needs no such care.
+        [ -n "$BT_MAC" ] && printf 'load-module module-suspend-on-idle timeout=1\n'
     fi
 }
 

@@ -13,6 +13,7 @@
   streamer-config eq-restore       re-apply /etc/streamer-eq.json (boot, card switch)
   streamer-config flip-toggle      flip the display by 180 degrees (restarts the display)
   streamer-config hotspot on|off
+  streamer-config wifi on|off       switch the Wi-Fi radio off/on (off only while Ethernet has an address)
   streamer-config pin [new]        print the setup PIN / generate a new one
   streamer-config lms-init         write a fixed player MAC into /etc/default/squeezelite (once)
   streamer-config room-state       JSON: room EQ on/off, filters loaded, engine (display menu)
@@ -29,6 +30,7 @@
   streamer-config bt-pair <mac>                  pair + trust + connect (and select) headphones
   streamer-config bt-toggle                      headphones <-> DAC (the remote's headphones key)
   streamer-config bt-select <mac> | bt-connect on|off | bt-forget <mac>
+  streamer-config bluealsa-exec                  (bluealsa.service) start bluealsa with SBC only, or SBC+LDAC when Wi-Fi is idle
   streamer-config bt-watch                       service loop: switch the audio chain to connected headphones
 
 The web UI is protected by a 6-digit PIN that is shown on the display's menu
@@ -91,10 +93,12 @@ MACHINE_ID = Path(os.environ.get('STREAMER_MACHINE_ID_FILE', '/etc/machine-id'))
 HOTSPOT_NET = Path('/run/systemd/network/05-streamer-hotspot.network')
 HOTSPOT_CONF = Path('/run/streamer-hostapd.conf')
 HOTSPOT_UNIT = 'streamer-hotspot'
+WIFI_OFF_FLAG = STATE_DIR / 'wifi-off'      # present: the user switched the Wi-Fi radio off
 HOTSPOT_IP = '192.168.4.1'
 AUDIO_SCRIPT = '/usr/local/bin/streamer-audio-default.sh'
 AUDIO_MARKER = Path(os.environ.get('STREAMER_AUDIO_MARKER', '/run/streamer-audio-active'))
 BT_ACTIVE = Path(os.environ.get('STREAMER_BT_ACTIVE', '/run/streamer-bt-active'))
+BT_CODEC = Path(os.environ.get('STREAMER_BT_CODEC', '/run/streamer-bt-codec'))    # "SBC"/"LDAC", for the display
 AUDIO_MODES = ('shared', 'exclusive')
 AUDIO_RATES = (44100, 48000, 88200, 96000, 176400, 192000)
 REPO_DIR = Path(__file__).resolve().parent.parent
@@ -313,6 +317,8 @@ def wifi_scan():
     if hotspot_active():
         raise UserError('Scanning is not possible while the setup hotspot is running. '
                         'Enter the network name by hand, or stop the hotspot first.')
+    if wifi_disabled():
+        raise UserError('Wi-Fi is switched off; turn it on first.')
     iface = wifi_iface()
     if not iface:
         raise UserError('No Wi-Fi interface found.')
@@ -401,6 +407,7 @@ def apply_network(d, old=None):
         if old is not None:
             save_json(NET_FILE, old, 0o600)
         raise UserError('The network configuration was rejected: ' + re.sub(r'password.*', '', out)[:300])
+    WIFI_OFF_FLAG.unlink(missing_ok=True)      # saving Wi-Fi settings means Wi-Fi is wanted
     if hotspot_active():
         hotspot_stop('network settings saved')      # leaves the AP and applies netplan itself
     else:
@@ -480,6 +487,66 @@ def set_ip(kind, settings):
     return f'{kind.capitalize()} set to DHCP. The network restarts now; look at the display for the new address.'
 
 
+# --- Wi-Fi radio on/off ----------------------------------------------------------
+# The AP6212 shares one 2.4 GHz radio between Wi-Fi and Bluetooth: with Wi-Fi up, LDAC
+# stutters (docs/plans/bluetooth.md). "Off" is remembered in STATE_DIR/wifi-off and enforced by
+# the watchdog; it is refused while Wi-Fi is the only network, and the watchdog turns Wi-Fi
+# back on by itself when the box has been offline for offline_seconds.
+
+def wifi_disabled():
+    return WIFI_OFF_FLAG.exists()
+
+
+def wifi_radio_busy():
+    """True while the Wi-Fi radio is in use (associated, or running the hotspot)."""
+    iface = wifi_iface()
+    if DRY or not iface or wifi_disabled():
+        return False
+    try:
+        return Path(f'/sys/class/net/{iface}/operstate').read_text().strip() == 'up'
+    except OSError:
+        return False
+
+
+def wifi_radio_down(iface):
+    sh(['systemctl', 'stop', f'netplan-wpa-{iface}.service'], mutate=True)
+    sh(['ip', 'link', 'set', iface, 'down'], mutate=True)
+
+
+def wifi_set(on, reason=''):
+    iface = wifi_iface()
+    if not iface:
+        raise UserError('No Wi-Fi interface found.')
+    log(f'wifi: {"on" if on else "off"} ({reason or "requested"})')
+    if on:
+        WIFI_OFF_FLAG.unlink(missing_ok=True)
+        sh(['ip', 'link', 'set', iface, 'up'], mutate=True)
+        sh(['systemctl', 'start', '--no-block', f'netplan-wpa-{iface}.service'], mutate=True)
+        background(['netplan', 'apply'], delay=0.5)
+        return 'Wi-Fi is on.'
+    if hotspot_active():
+        raise UserError('Stop the setup hotspot first.')
+    if not DRY and not any(n['kind'] == 'ethernet' and n['addresses'] for n in net_info()):
+        raise UserError('Wi-Fi is the only network: connect Ethernet first, or the box would be unreachable.')
+    WIFI_OFF_FLAG.parent.mkdir(parents=True, exist_ok=True)
+    WIFI_OFF_FLAG.write_text('1\n')
+    wifi_radio_down(iface)
+    return 'Wi-Fi is off.'
+
+
+def wifi_enforce_off():
+    """Watchdog: keep the radio down while the user switched it off (netplan apply may revive it)."""
+    iface = wifi_iface()
+    if DRY or not iface or not wifi_disabled():
+        return
+    try:
+        state = Path(f'/sys/class/net/{iface}/operstate').read_text().strip()
+    except OSError:
+        return
+    if state != 'down':
+        wifi_radio_down(iface)
+
+
 # --- setup hotspot ---------------------------------------------------------------
 
 def hotspot_info():
@@ -510,6 +577,8 @@ def hotspot_start(reason=''):
         raise UserError('hostapd is not installed (apt-get install hostapd).')
     if hotspot_active():
         return hotspot_info()
+    if wifi_disabled():
+        raise UserError('Wi-Fi is switched off; turn it on first.')
     h = hotspot_info()
     log(f'hotspot: starting ({reason or "requested"})')
     conf = (f'interface={iface}\ndriver=nl80211\nssid={h["ssid"]}\nhw_mode=g\nchannel=6\n'
@@ -581,6 +650,7 @@ def watchdog():
                 # otherwise a box on Ethernet drops a hand-started hotspot within 10 s.
                 activity['t'] = now
             was_active = active
+            wifi_enforce_off()
             idle = now - activity['t']
             if active:
                 busy = idle < cfg['hotspot_idle_seconds'] or hotspot_clients() > 0
@@ -595,7 +665,10 @@ def watchdog():
                 offline_since = None
             else:
                 offline_since = offline_since or now
-                if (cfg['auto_hotspot'] and wifi_iface()
+                if wifi_disabled() and now - offline_since > cfg['offline_seconds']:
+                    wifi_set(True, 'no network for %d s' % cfg['offline_seconds'])
+                    offline_since = now
+                elif (cfg['auto_hotspot'] and not wifi_disabled() and wifi_iface()
                         and now - offline_since > cfg['offline_seconds']):
                     try:
                         hotspot_start('no network for %d s' % cfg['offline_seconds'])
@@ -2142,6 +2215,57 @@ def bt_rate(mac):
     return int(m.group(1)) if m and m.group(1) in ('44100', '48000') else 48000
 
 
+def bluealsa_flags():
+    """bluealsa command line (without the program): A2DP source only, volume to the headphones,
+    and LDAC only while the Wi-Fi radio is idle (they share one 2.4 GHz radio; LDAC at 990 kbit/s
+    stutters next to Wi-Fi, SBC does not)."""
+    flags = ['-S', '-p', 'a2dp-source', '--a2dp-volume']
+    if not wifi_radio_busy():
+        flags += ['-c', 'LDAC', '--ldac-quality=high']
+    return flags
+
+
+def bluealsa_exec():
+    """ExecStart of bluealsa.service (systemd/bluealsa.service.d/10-source-only.conf)."""
+    os.execv('/usr/bin/bluealsa', ['/usr/bin/bluealsa'] + bluealsa_flags())
+
+
+def bt_codecs_offered():
+    rc, out = sh(['bluealsa-cli', 'status'])
+    m = re.search(r'A2DP-source\s*:\s*(.*)', out) if rc == 0 else None
+    return set(m.group(1).split()) if m else None
+
+
+def bt_codec_policy_wanted():
+    """True when bluealsa runs with other codecs than the Wi-Fi state calls for."""
+    have = bt_codecs_offered()
+    if DRY or have is None:
+        return False
+    return ('LDAC' in have) == wifi_radio_busy()
+
+
+def bt_codec_selected(mac):
+    """Codec of the running A2DP stream ("SBC", "LDAC"...), or '' (idle: no stream negotiated)."""
+    rc, out = sh(['bluealsa-cli', 'info', f"/org/bluealsa/hci0/dev_{mac.replace(':', '_')}/a2dpsrc/sink"])
+    m = re.search(r'Selected codec:\s*(\S+)', out) if rc == 0 else None
+    return m.group(1).upper() if m else ''
+
+
+def bt_write_codec(mac):
+    """Keep BT_CODEC in step with the headphones' codec (the display shows it next to the icon)."""
+    codec = bt_codec_selected(mac) if mac else ''
+    try:
+        old = BT_CODEC.read_text().strip()
+    except OSError:
+        old = ''
+    if codec == old:
+        return
+    if codec:
+        BT_CODEC.write_text(codec + '\n')
+    else:
+        BT_CODEC.unlink(missing_ok=True)
+
+
 def bt_set_marker(mac):
     """Write or remove BT_ACTIVE; True when it changed."""
     if (mac or None) == bt_marker():
@@ -2159,6 +2283,9 @@ def bt_watch():
     gone = seen = 0
     last_try = 0.0
     was_off = False                 # saw them disconnected while on hold
+    codec_since = 0.0               # when the Wi-Fi state first disagreed with bluealsa's codecs
+    codec_last = 0.0                # last bluealsa restart for that
+    shown = 0.0                     # last time the codec file was refreshed
     while True:
         try:
             mac = bt_selected()
@@ -2183,6 +2310,20 @@ def bt_watch():
             gone = 0 if ok else gone + 1
             # two good polls to switch over, three bad ones to switch back (no flapping)
             want = mac if (ok and seen >= 2) else (None if (not mac or gone >= 3) else bt_marker())
+            if bt_codec_policy_wanted():
+                codec_since = codec_since or time.time()
+                # steady for 15 s (no restart on a Wi-Fi blip), and not more often than every minute
+                if time.time() - codec_since > 15 and time.time() - codec_last > 60:
+                    codec_last = time.time()
+                    codec_since = 0.0
+                    log('bt-watch: Wi-Fi state changed; restarting bluealsa with '
+                        + ('SBC only' if wifi_radio_busy() else 'LDAC'))
+                    sh(['systemctl', 'restart', 'bluealsa'], mutate=True)
+            else:
+                codec_since = 0.0
+            if time.time() - shown > 4 or want != bt_marker():
+                shown = time.time()
+                bt_write_codec(bt_marker() if ok else None)
             if bt_set_marker(want):
                 log(f'bt-watch: headphones {"connected: " + want if want else "gone"}; switching the audio chain')
                 sh(['bash', AUDIO_SCRIPT, 'reload'], timeout=120, mutate=True)
@@ -2332,7 +2473,8 @@ def info():
     return {'hostname': host, 'ip': ip or (HOTSPOT_IP if hs else None),
             'url': f'http://{ip or HOTSPOT_IP}{suffix}' if (ip or hs) else None,
             'mdns': f'http://{host}.local{suffix}', 'pin': get_pin(),
-            'hotspot': hs, 'online': is_online()}
+            'hotspot': hs, 'online': is_online(),
+            'wifi': {'present': bool(wifi_iface()), 'enabled': not wifi_disabled()}}
 
 
 def full_state():
@@ -2522,6 +2664,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             msg = wifi_forget(b.get('ssid'))
         elif route == 'ip':
             msg = set_ip(b.get('kind'), b)
+        elif route == 'wifi/power':
+            msg = wifi_set(bool(b.get('on')), 'requested from the web UI')
         elif route == 'hotspot':
             if b.get('on'):
                 hotspot_start('requested from the web UI')
@@ -2642,6 +2786,12 @@ def cli(argv):
             print(eq_restore())
         elif cmd == 'flip-toggle':
             print(display_set(flip=not display_state()['flip']))
+        elif cmd == 'bluealsa-exec':
+            bluealsa_exec()
+        elif cmd == 'wifi':
+            if argv[1:2] not in (['on'], ['off']):
+                raise IndexError
+            print(wifi_set(argv[1] == 'on', 'requested from the CLI'))
         elif cmd == 'hotspot':
             if argv[1:2] == ['on']:
                 hotspot_start('requested from the CLI')

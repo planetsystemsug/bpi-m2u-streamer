@@ -97,6 +97,11 @@ textarea { width: 100%; min-height: 120px; padding: 10px; font: 13px/1.4 ui-mono
     <p class="muted" id="hs-text"></p>
     <button class="act sec" onclick="post('hotspot',{on:false})">Stop hotspot</button>
   </div>
+  <div class="card" id="wifipwr-card">
+    <h2>Wi-Fi radio</h2>
+    <p class="muted" id="wifipwr-text"></p>
+    <button class="act sec" id="wifiPwr"></button>
+  </div>
   <div class="card">
     <h2>Wi-Fi</h2>
     <div id="wifi-saved"></div>
@@ -444,6 +449,12 @@ function render() {
   // network
   $('hs-card').hidden = !i.hotspot;
   if (i.hotspot) $('hs-text').textContent = `Network "${i.hotspot.ssid}", password ${i.hotspot.psk}, this page: http://${i.hotspot.ip}`;
+  const wp = i.wifi || {present: false, enabled: true};
+  $('wifipwr-card').hidden = !wp.present;
+  $('wifipwr-text').textContent = wp.enabled ? 'On. Bluetooth headphones switch to the lighter SBC codec while Wi-Fi is on; with Wi-Fi off (Ethernet needed) they use LDAC.'
+    : 'Off. Turns itself on again if the box has no network for a while.';
+  $('wifiPwr').textContent = wp.enabled ? 'Turn Wi-Fi off' : 'Turn Wi-Fi on';
+  $('wifiPwr').dataset.on = wp.enabled ? '' : '1';
   $('hsOn').hidden = !S.hotspot_available || !!i.hotspot;
   if (!S.hotspot_available) { $('hs-avail').textContent = 'Not available: hostapd is not installed on this box.'; }
   const ws = $('wifi-saved'); ws.textContent = '';
@@ -627,6 +638,7 @@ $('scanBtn').onclick = async () => {
   $('scanBtn').disabled = false;
 };
 $('connectBtn').onclick = () => post('wifi/connect', {ssid: $('w-ssid').value, password: $('w-pass').value, hidden: $('w-hidden').checked});
+$('wifiPwr').onclick = () => post('wifi/power', {on: !!$('wifiPwr').dataset.on});
 $('hsOn').onclick = () => confirm('The box leaves its Wi-Fi network and opens its own. Continue?') && post('hotspot', {on: true});
 $('audioSave').onclick = () => {
   const c = document.querySelector('input[name=card]:checked');

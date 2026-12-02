@@ -91,3 +91,56 @@ class BluetoothTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class CodecPolicyTest(unittest.TestCase):
+    """LDAC only while the shared 2.4 GHz radio is free of Wi-Fi; Wi-Fi off is remembered."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.m = load(self.tmp)
+        self.m.log = lambda *a, **k: None
+        self.cmds = []
+        self.offered = 'SBC LDAC'
+
+        def sh(args, input=None, timeout=20, mutate=False):
+            self.cmds.append(args)
+            if args[:2] == ['bluealsa-cli', 'status']:
+                return 0, f'Profiles:\n  A2DP-source : {self.offered}'
+            return 0, ''
+        self.m.sh = sh
+
+    def test_flags_follow_wifi(self):
+        self.m.wifi_radio_busy = lambda: True
+        self.assertNotIn('LDAC', self.m.bluealsa_flags())
+        self.m.wifi_radio_busy = lambda: False
+        f = self.m.bluealsa_flags()
+        self.assertEqual(f[f.index('-c') + 1], 'LDAC')
+        self.assertIn('a2dp-source', f)
+
+    def test_restart_wanted_only_on_mismatch(self):
+        self.m.DRY = False
+        self.m.wifi_radio_busy = lambda: True          # Wi-Fi up, LDAC still offered
+        self.assertTrue(self.m.bt_codec_policy_wanted())
+        self.offered = 'SBC'
+        self.assertFalse(self.m.bt_codec_policy_wanted())
+        self.m.wifi_radio_busy = lambda: False         # Wi-Fi off, SBC only
+        self.assertTrue(self.m.bt_codec_policy_wanted())
+        self.offered = 'SBC LDAC'
+        self.assertFalse(self.m.bt_codec_policy_wanted())
+
+    def test_wifi_off_needs_ethernet_and_is_remembered(self):
+        self.m.DRY = False
+        self.m.wifi_iface = lambda: 'wlan0'
+        self.m.hotspot_active = lambda: False
+        self.m.net_info = lambda: [{'kind': 'wifi', 'addresses': ['10.0.0.2/24'], 'hotspot': False}]
+        with self.assertRaises(self.m.UserError):
+            self.m.wifi_set(False)
+        self.assertFalse(self.m.wifi_disabled())
+        self.m.net_info = lambda: [{'kind': 'ethernet', 'addresses': ['10.0.0.3/24'], 'hotspot': False}]
+        self.m.wifi_set(False)
+        self.assertTrue(self.m.wifi_disabled())
+        self.assertIn(['ip', 'link', 'set', 'wlan0', 'down'], self.cmds)
+        self.m.wifi_set(True)
+        self.assertFalse(self.m.wifi_disabled())
