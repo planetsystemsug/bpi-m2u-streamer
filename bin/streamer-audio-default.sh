@@ -491,7 +491,9 @@ if [ "$hw2" = "$hw" ] && [ "$marker" != "$want_marker" ]; then
     for u in streamer-pulseaudio mpd soloist squeezelite; do
         systemctl -q is-active "$u" 2>/dev/null && running+=("$u")
     done
-    systemctl stop mpd soloist squeezelite streamer-pulseaudio 2>/dev/null || true
+    # Stop only what is running: a player that is merely queued (at boot it waits for
+    # this very job) must keep its pending start, and a plain stop would cancel it.
+    if [ ${#running[@]} -gt 0 ]; then systemctl stop "${running[@]}" 2>/dev/null || true; fi
     # CamillaDSP holds dmixer (the card) and the loopback open: (re)start it before
     # the players, or stop it when the chain no longer uses it.
     # Starts are queued with --no-block: this script usually runs inside the start
