@@ -46,5 +46,16 @@ are seen off and on again.
 
 - Reconnect after the headphones are power-cycled by themselves (not tried).
 - Spotify and the remote key over Bluetooth; display menu row on the panel.
-- Codecs beyond SBC (AAC/aptX/LDAC need bluez-alsa built with them and headphone support).
+- AAC/aptX are not enabled; LDAC is (see below).
 - A2DP delay is about 350 ms: video sync is not a goal here.
+
+## LDAC (2026-12-02)
+
+bluealsa 4.3.1 (Debian trixie, BlueZ 5.82) supports LDAC out of the box. The drop-in
+`10-source-only.conf` now runs `bluealsa -S -p a2dp-source --a2dp-volume -c LDAC --ldac-quality=high`.
+Verified on the test box with Moondrop Golden Ages 2: `bluealsa-cli status` lists
+`A2DP-source : SBC LDAC`; during playback the PCM was running, S32_LE, 2 ch, 48000 Hz, available
+codecs SBC and LDAC, selected LDAC. Other headphones work the same if they advertise LDAC; the
+rest stay on SBC. On the test box the change had been made in a separate
+`bluealsa.service.d/override.conf`; it is now in the repo file, so that extra drop-in is redundant
+(harmless: same command line).
