@@ -144,3 +144,15 @@ class CodecPolicyTest(unittest.TestCase):
         self.assertIn(['ip', 'link', 'set', 'wlan0', 'down'], self.cmds)
         self.m.wifi_set(True)
         self.assertFalse(self.m.wifi_disabled())
+
+    def test_bt_off_is_remembered(self):
+        self.m.DRY = False
+        self.m.bt_check = lambda: None
+        self.m.BT_OFF_FLAG = Path(self.tmp) / 'bt-off'
+        self.m.bt_power(False)
+        self.assertTrue(self.m.bt_disabled())
+        self.assertIn(['bluetoothctl', 'power', 'off'], self.cmds)
+        with self.assertRaises(self.m.UserError):
+            self.m.bt_scan()
+        self.m.bt_power(True)
+        self.assertFalse(self.m.bt_disabled())

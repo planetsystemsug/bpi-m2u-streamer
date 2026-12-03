@@ -951,6 +951,15 @@ def qr_image(text, size):
     return im
 
 
+# Files behind the root menu's labels (headphones, Bluetooth, Wi-Fi): when one appears or
+# goes, also from the web UI or by itself, the rows are rebuilt.
+MENU_STATE_FILES = ('/run/streamer-bt-active', '/var/lib/streamer-config/bt-off', '/var/lib/streamer-config/wifi-off')
+
+
+def menu_state():
+    return tuple(os.path.exists(f) for f in MENU_STATE_FILES)
+
+
 class Menu:
     TOP, ROW_H, ROWS = 40, 40, 5
     BAR_Y = 266
@@ -960,6 +969,7 @@ class Menu:
         self.message = ('', 0.0)
         self.last_input = time.monotonic()
         self.dirty = True
+        self.state = menu_state()
         self.push(self.root_page())
 
     # -- pages ------------------------------------------------------------------
@@ -969,6 +979,7 @@ class Menu:
             ('Audio output', lambda: self.push(self.audio_page())),
             ('Sound (EQ preset)', lambda: self.push(self.sound_page())),
             *self.headphone_rows(),
+            *self.bluetooth_rows(),
             ('Flip display 180°', self.flip),
             *self.wifi_rows(),
             ('Setup hotspot', lambda: self.push(self.hotspot_page())),
@@ -1007,12 +1018,25 @@ class Menu:
     def headphone_rows(self):
         # Only when headphones are paired and selected: one row that flips between them and the DAC.
         bt = streamer_json('bt-state') or {}
-        if not (bt.get('installed') and bt.get('selected')):
+        if not (bt.get('installed') and bt.get('selected') and bt.get('enabled', True)):
             return []
         name = next((d['name'] for d in bt.get('paired', []) if d['mac'] == bt['selected']), 'headphones')[:24]
         if bt.get('active'):
             return [('Headphones off (' + name + ')', lambda: self.set_headphones(False))]
         return [('Connect ' + name, lambda: self.set_headphones(True))]
+
+    def bluetooth_rows(self):
+        bt = streamer_json('bt-state') or {}
+        if not bt.get('installed'):
+            return []
+        on = bt.get('enabled', True)
+        return [('Bluetooth: ' + ('On' if on else 'Off'), lambda: self.set_bluetooth(not on))]
+
+    def set_bluetooth(self, on):
+        self.say('Bluetooth on...' if on else 'Bluetooth off...')
+        self.run_bg([STREAMER_CONFIG, 'bt-power', 'on' if on else 'off'])
+        self.stack = self.stack[:1]
+        self.dirty = True
 
     def wifi_rows(self):
         # One row: Wi-Fi shares the radio with Bluetooth, so the user can switch it off (needs Ethernet).
@@ -1178,6 +1202,14 @@ class Menu:
         return None
 
     def tick(self):
+        state = menu_state()
+        if state != self.state:
+            self.state = state
+            root = self.stack[0]
+            index = root['index']
+            root['rows'] = self.root_page()['rows']
+            root['index'] = min(index, len(root['rows']) - 1)
+            self.dirty = True
         if self.message[0] and time.monotonic() > self.message[1]:
             self.message = ('', 0.0)
             self.dirty = True

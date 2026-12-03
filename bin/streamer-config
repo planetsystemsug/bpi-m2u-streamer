@@ -31,6 +31,7 @@
   streamer-config bt-toggle                      headphones <-> DAC (the remote's headphones key)
   streamer-config bt-select <mac> | bt-connect on|off | bt-forget <mac>
   streamer-config bluealsa-exec                  (bluealsa.service) start bluealsa with SBC only, or SBC+LDAC when Wi-Fi is idle
+  streamer-config bt-power on|off                Bluetooth radio on/off (remembered)
   streamer-config bt-watch                       service loop: switch the audio chain to connected headphones
 
 The web UI is protected by a 6-digit PIN that is shown on the display's menu
@@ -94,6 +95,7 @@ HOTSPOT_NET = Path('/run/systemd/network/05-streamer-hotspot.network')
 HOTSPOT_CONF = Path('/run/streamer-hostapd.conf')
 HOTSPOT_UNIT = 'streamer-hotspot'
 WIFI_OFF_FLAG = STATE_DIR / 'wifi-off'      # present: the user switched the Wi-Fi radio off
+BT_OFF_FLAG = STATE_DIR / 'bt-off'          # present: the user switched Bluetooth off
 HOTSPOT_IP = '192.168.4.1'
 AUDIO_SCRIPT = '/usr/local/bin/streamer-audio-default.sh'
 AUDIO_MARKER = Path(os.environ.get('STREAMER_AUDIO_MARKER', '/run/streamer-audio-active'))
@@ -2090,11 +2092,34 @@ def bt_powered():
     return rc == 0 and 'Powered: yes' in out
 
 
+def bt_disabled():
+    return BT_OFF_FLAG.exists()
+
+
+def bt_power(on):
+    """Switch the Bluetooth radio; "off" is remembered and enforced by bt-watch."""
+    bt_check()
+    if on:
+        BT_OFF_FLAG.unlink(missing_ok=True)
+        sh(['bluetoothctl', 'power', 'on'], mutate=True)
+        return 'Bluetooth is on.'
+    BT_OFF_FLAG.parent.mkdir(parents=True, exist_ok=True)
+    BT_OFF_FLAG.write_text('1\n')
+    sh(['bluetoothctl', 'power', 'off'], mutate=True)
+    return 'Bluetooth is off. The sound goes back to the DAC.'
+
+
+def bt_check_enabled():
+    bt_check()
+    if bt_disabled():
+        raise UserError('Bluetooth is switched off.')
+
+
 def bt_state():
     if DRY:
-        return {'installed': True, 'powered': True, 'selected': '', 'active': False, 'hold': False, 'paired': [],
+        return {'enabled': not bt_disabled(), 'installed': True, 'powered': True, 'selected': '', 'active': False, 'hold': False, 'paired': [],
                 'service': 'dry-run'}
-    st = {'installed': bt_installed(), 'powered': False, 'selected': bt_selected(), 'active': bt_active(),
+    st = {'enabled': not bt_disabled(), 'installed': bt_installed(), 'powered': False, 'selected': bt_selected(), 'active': bt_active(),
           'hold': bt_hold(), 'paired': [], 'service': ''}
     if not st['installed']:
         return st
@@ -2119,7 +2144,7 @@ def bt_check():
 
 def bt_scan(seconds=BT_SCAN_SECONDS):
     """Look for audio devices (headphones in pairing mode) for a few seconds."""
-    bt_check()
+    bt_check_enabled()
     if DRY:
         return []
     sh(['bluetoothctl', 'power', 'on'], mutate=True)
@@ -2140,7 +2165,7 @@ def bt_scan(seconds=BT_SCAN_SECONDS):
 def bt_pair(mac):
     """Pair, trust and connect; the headphones must be in pairing mode (and just scanned)."""
     mac = bt_mac(mac)
-    bt_check()
+    bt_check_enabled()
     sh(['bluetoothctl', 'power', 'on'], mutate=True)
     sh(['bluetoothctl', 'pairable', 'on'], mutate=True)
     i = bt_info(mac)
@@ -2165,7 +2190,7 @@ def bt_pair(mac):
 
 def bt_select(mac):
     mac = bt_mac(mac)
-    bt_check()
+    bt_check_enabled()
     with state_lock:
         write_audio_default('BT_DEVICE', mac)
         write_audio_default('BT_HOLD', 0)
@@ -2178,6 +2203,8 @@ def bt_connect(on):
     mac = bt_selected()
     if not mac:
         raise UserError('No headphones selected.')
+    if on and bt_disabled():
+        raise UserError('Bluetooth is switched off.')
     with state_lock:
         write_audio_default('BT_HOLD', 0 if on else 1)
     if on:
@@ -2290,6 +2317,10 @@ def bt_watch():
         try:
             mac = bt_selected()
             ok = False
+            if bt_disabled():
+                if bt_powered():                    # bluetoothd powers the adapter on at boot
+                    sh(['bluetoothctl', 'power', 'off'], mutate=True)
+                mac = ''                            # no reconnects; back to the DAC
             if mac:
                 i = bt_info(mac)
                 ok = bool(i and i['connected'] and bt_has_pcm(mac))
@@ -2842,6 +2873,8 @@ def cli(argv):
             print(bt_connect(not (bt_active() and not bt_hold())))
         elif cmd == 'bt-forget':
             print(bt_forget(argv[1]))
+        elif cmd == 'bt-power':
+            print(bt_power(argv[1] != 'off'))
         elif cmd == 'bt-watch':
             bt_watch()
         else:
