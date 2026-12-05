@@ -620,6 +620,22 @@ class IrTest(unittest.TestCase):
         self.assertEqual(c('mute'), ['mixer', 'muting', 'toggle'])
         self.assertIsNone(c('menu'))
 
+    def test_source_starts_stopped_lms_with_old_state_file(self):
+        lm = self.tmp / 'lms.json'
+        lm.write_text(json.dumps({'state': 'stop', 'connected': True, 'tracks': 60,
+                                  'server': 'lms.invalid:9000', 'player_id': 'aa:bb'}))
+        old = time.time() - 3600
+        os.utime(lm, (old, old))
+        self.ir.LMS_STATE = str(lm)
+        self.ir.SPOTIFY_STATE = str(self.tmp / 'missing.json')
+        ran, rpc = [], []
+        self.ir.run = lambda args: ran.append(args) or subprocess.CompletedProcess(args, 2)
+        self.ir.lms_rpc = lambda cmd, state=None: rpc.append((cmd, state['player_id'])) or {}
+        self.ir.do_action('source', {'volume_step': 5})
+        self.assertEqual(rpc, [(['play'], 'aa:bb')])          # Spotify failed, LMS started
+        self.assertIn(['mpc', '-q', 'pause'], ran)            # and MPD was paused
+        self.assertEqual(self.ir.active_source(), 'mpd')      # old file still does not count as active
+
     def test_room_eq_key_works_for_every_source(self):
         ran = []
         self.ir.run = lambda args: ran.append(args)

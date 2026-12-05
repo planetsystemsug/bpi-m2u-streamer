@@ -129,10 +129,10 @@ def note_seen(scan, action):
         pass
 
 
-def read_state(path):
-    """A fresh state file of streamer-source-event, or None."""
+def read_state(path, max_age=STATE_MAX_AGE):
+    """A fresh state file of streamer-source-event, or None (max_age None: any age)."""
     try:
-        if time.time() - os.path.getmtime(path) > STATE_MAX_AGE:
+        if max_age is not None and time.time() - os.path.getmtime(path) > max_age:
             return None
         with open(path) as f:
             return json.load(f)
@@ -292,7 +292,9 @@ def start_source(name):
         r = run([SOLOIST, 'ctl', '-D', SOLOIST_DATA_DIR, 'play'])
         return bool(r and r.returncode == 0)
     if name == 'lms':
-        st = read_state(LMS_STATE) or {}
+        # Any age: the watcher refreshes lms.json only while LMS plays or is paused, so a
+        # stopped player's file is old. A stale server/player just makes the play RPC fail.
+        st = read_state(LMS_STATE, max_age=None) or {}
         if not st.get('connected') or not st.get('tracks'):
             return False                     # player offline or nothing in its playlist
         return lms_rpc(['play'], st) is not None
