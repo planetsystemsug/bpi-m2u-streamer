@@ -55,6 +55,9 @@ MPD_CONF=/etc/mpd_local.conf
 PULSE_DAEMON_CONF=/etc/pulse/daemon.conf.d/streamer.conf
 PULSE_SINK_PA=/etc/pulse/streamer-sink.pa
 marker_file=/run/streamer-audio-active
+# Written just before the players are restarted (new and old output card), so
+# streamer-source-event can resume what was playing once they are back.
+restart_file="${STREAMER_PLAYERS_RESTART:-/run/streamer-players-restart}"
 
 # The PCM the players use in shared mode (the equalizer plan points this at its chain).
 SHARED_PCM=streamer_out
@@ -501,6 +504,8 @@ hw2="${target:-$(first_card)}"
 marker="$(cat "$marker_file" 2>/dev/null)"
 if [ "$hw2" = "$hw" ] && [ "$marker" != "$want_marker" ]; then
     logger -t streamer-audio "restarting players for ${target:-onboard} ($AUDIO_MODE $fmt $rate)"
+    # Before the stop: the watcher must not take the stopped players for "nothing plays".
+    printf 'TARGET=%s\nPREV=%s\n' "${target:-onboard}" "$(sed -n 's/^CARD=//p' <<<"$marker")" > "$restart_file" || true
     if [ -n "$target" ] && [ -n "$ctl" ]; then
         amixer -c "$target" sset "$ctl" "${PCM_VOLUME}%" >/dev/null 2>&1 || true
     fi

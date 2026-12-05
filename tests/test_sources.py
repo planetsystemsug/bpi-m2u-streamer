@@ -50,6 +50,7 @@ class Env:
             'STREAMER_SQUEEZELITE_CONF': str(self.conf), 'STREAMER_SOURCE_PREEMPT': 'pause',
             'STREAMER_LAST_PLAYING': str(self.tmp / 'last-playing.json'),
             'STREAMER_MPD_STATE': str(self.tmp / 'mpd-state'),
+            'STREAMER_PLAYERS_RESTART': str(self.tmp / 'players-restart'),
         })
         if last_playing is not None:
             (self.tmp / 'last-playing.json').write_text(json.dumps({'source': last_playing}))
@@ -818,6 +819,145 @@ class ConfigTest(unittest.TestCase):
         m = self.module()
         self.assertIn('squeezelite', m.SERVICES)
         self.assertIn('streamer-source-event', m.SERVICES)
+
+
+
+class SwitchResumeTest(unittest.TestCase):
+    """A DAC switch restarts the players: what played must come back."""
+
+    SP_PLAY = 'soloist ctl -D /var/lib/soloist play'
+
+    def setUp(self):
+        self.env = Env()
+        self.addCleanup(self.env.close)
+        self.bump = 0
+
+    def restart(self, target, prev):
+        """streamer-audio-default.sh restarting the players (a new note each time)."""
+        e = self.env
+        note = e.tmp / 'players-restart'
+        note.write_text(f'TARGET={target}\nPREV={prev}\n')
+        self.bump += 1
+        t = time.time() + self.bump
+        os.utime(note, (t, t))
+
+    def last(self):
+        return json.loads((self.env.tmp / 'last-playing.json').read_text())['source']
+
+    def test_spotify_resumed_after_dac_switch(self):
+        e = self.env
+        e.set(spotify='playing')
+        e.tick()
+        self.restart('2', 'onboard')                     # a DAC came: players restarted
+        e.set(spotify='idle')                            # Soloist back, logged in, stopped
+        e.tick()
+        self.assertEqual(e.commands(), [self.SP_PLAY])
+        e.set(spotify='playing')
+        e.tick()
+        self.assertEqual(e.arb.boot_resume, '')
+        self.assertEqual(self.last(), 'spotify')
+
+    def test_waits_while_players_come_back(self):
+        e = self.env
+        e.set(mpd='playing')
+        e.tick()
+        self.restart('1', '1')                           # mode change on the same card
+        e.set(mpd=None)                                  # MPD not up yet (stopped fixture = up)
+        (e.fix / 'mpc-status.txt').unlink()
+        e.arb.idle_since = time.monotonic() - 60         # long silence: still kept
+        e.tick()
+        self.assertEqual(e.commands(), [])
+        self.assertEqual(self.last(), 'mpd')
+        e.set(mpd='paused')                              # restore_paused
+        e.tick()
+        self.assertEqual(e.commands(), [MPD_PLAY])
+
+    def test_dac_gone_holds_until_it_returns(self):
+        e = self.env
+        e.set(spotify='playing')
+        e.tick()
+        self.restart('onboard', '2')                     # DAC switched off
+        e.set(spotify='idle')
+        e.tick()
+        self.assertEqual(e.commands(), [])               # no music into the onboard codec
+        self.assertEqual(e.arb.held, 'spotify')
+        e.arb.idle_since = time.monotonic() - 60
+        e.tick()
+        self.assertEqual(self.last(), 'spotify')         # kept while waiting
+        self.restart('2', 'onboard')                     # DAC back
+        e.tick()
+        self.assertEqual(e.commands(), [self.SP_PLAY])
+        self.assertEqual(e.arb.held, '')
+
+    def test_hold_ends_when_something_is_started(self):
+        e = self.env
+        e.set(spotify='playing')
+        e.tick()
+        self.restart('onboard', '2')
+        e.set(spotify='idle')
+        e.tick()
+        e.set(spotify='idle', mpd='playing')             # the user plays MPD meanwhile
+        e.tick()
+        self.assertEqual(e.arb.held, '')
+        self.assertEqual(self.last(), 'mpd')
+
+    def test_hold_gives_up(self):
+        e = self.env
+        e.set(spotify='playing')
+        e.tick()
+        self.restart('onboard', '2')
+        e.set(spotify='idle')
+        e.tick()
+        e.arb.held_until = 0
+        e.tick()
+        self.assertEqual(e.arb.held, '')
+        self.restart('2', 'onboard')                     # DAC back much later: silence
+        e.arb.idle_since = time.monotonic() - 60
+        e.tick()
+        self.assertEqual(e.commands(), [])
+
+    def test_nothing_playing_nothing_resumed(self):
+        e = self.env
+        e.set(mpd='paused')
+        e.tick()
+        self.restart('2', 'onboard')
+        e.tick()
+        self.assertEqual(e.commands(), [])
+
+    def test_note_from_before_the_watcher_is_ignored(self):
+        e = self.env
+        self.restart('2', 'onboard')
+        e.arb = e.mod.Arbiter(e.mod.make_sources())     # watcher (re)started after the note
+        (e.tmp / 'last-playing.json').write_text(json.dumps({'source': 'mpd'}))
+        e.set(mpd='paused')
+        e.tick()
+        self.assertEqual(e.commands(), [])
+
+    def test_pause_flag_waits_for_the_resume(self):
+        # MPD was paused by Spotify (auto-resume flag). The restart ends Spotify's
+        # session: Spotify must come back, MPD must stay paused.
+        e = self.env
+        e.set(mpd='playing')
+        e.tick()
+        e.set(mpd='playing', spotify='playing')
+        e.tick()
+        e.set(mpd='paused', spotify='playing')
+        e.tick()
+        self.assertIn('mpd-paused-by-spotify', e.flag_names())
+        self.restart('2', 'onboard')
+        e.set(mpd='paused', spotify='idle')
+        e.tick()
+        self.assertEqual(e.commands(), [self.SP_PLAY])
+
+    def test_switched_off(self):
+        e = self.env
+        e.mod.RESUME_AFTER_SWITCH = False
+        e.set(spotify='playing')
+        e.tick()
+        self.restart('2', 'onboard')
+        e.set(spotify='idle')
+        e.tick()
+        self.assertEqual(e.commands(), [])
 
 
 if __name__ == '__main__':

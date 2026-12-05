@@ -47,6 +47,18 @@ BOOT_RESUME_SECS. MPD comes up paused at its saved song and position
 (restore_paused in mpd.conf), so only this decides whether it plays.
 STREAMER_RESUME_ON_BOOT=0 in /etc/default/streamer-source turns it off.
 
+Resume after an output switch: when the DAC comes or goes, Bluetooth headphones
+connect or leave, or the audio mode changes, streamer-audio-default.sh restarts
+all players (they hold open ALSA handles), which stops Spotify and leaves MPD
+paused. It writes PLAYERS_RESTART (new and old output card) first; on a new
+note the source recorded as playing is resumed once it is ready, the same way
+as at start-up. If the output went from a USB card to the onboard codec (the
+DAC was switched off or unplugged), nothing is resumed there: the source waits
+for the next switch (the DAC coming back) for up to DAC_RESUME_SECS, and
+LAST_PLAYING is kept meanwhile. Starting something by hand ends the wait.
+STREAMER_RESUME_AFTER_SWITCH=0 turns this off, STREAMER_DAC_RESUME_SECS
+changes the wait.
+
 Adding a source: subclass Source, implement poll/playing/ended/pause/resume
 (and stop/snapshot if useful), add it to make_sources(). Nothing else changes.
 
@@ -91,6 +103,9 @@ RESUME_ON_BOOT = os.environ.get('STREAMER_RESUME_ON_BOOT', '1').lower() not in (
 IDLE_RECORD_SECS = 6.0     # nothing must play this long before "nothing" is recorded
 BOOT_RESUME_SECS = 120.0   # give up the start-up resume after this long
 BOOT_RESUME_TRIES = 3
+PLAYERS_RESTART = os.environ.get('STREAMER_PLAYERS_RESTART', '/run/streamer-players-restart')
+RESUME_AFTER_SWITCH = os.environ.get('STREAMER_RESUME_AFTER_SWITCH', '1').lower() not in ('0', 'no', 'off', 'false')
+DAC_RESUME_SECS = float(os.environ.get('STREAMER_DAC_RESUME_SECS', '900'))   # wait for a DAC that went away
 # MPD's state file (song, position, play/pause) is written every state_file_interval
 # but never fsynced, and Armbian writes dirty data back only after 120 s
 # (commit=120, vm.dirty_expire_centisecs=12000): after a power cut it was found
@@ -253,6 +268,17 @@ def read_last_playing(path):
             return str(json.load(f).get('source') or '')
     except (OSError, ValueError, AttributeError):
         return ''
+
+
+def read_players_restart(path):
+    """(mtime_ns, fields) of the audio script's player-restart note, or (None, {})."""
+    try:
+        mtime = os.stat(path).st_mtime_ns
+        with open(path) as f:
+            text = f.read()
+    except OSError:
+        return None, {}
+    return mtime, dict(l.split('=', 1) for l in text.splitlines() if '=' in l)
 
 
 def write_last_playing(path, name):
@@ -935,6 +961,11 @@ class Arbiter:
         self.boot_resume = self.recorded if RESUME_ON_BOOT and self.recorded in self.by_name else ''
         self.boot_deadline = time.monotonic() + BOOT_RESUME_SECS
         self.boot_tries = 0
+        self.resume_label = 'start-up'
+        self.restart_path = PLAYERS_RESTART
+        self.restart_seen = read_players_restart(self.restart_path)[0]   # older notes: not ours
+        self.held = ''                     # source waiting for its DAC to come back
+        self.held_until = 0.0
         self.mpd_state_path = MPD_STATE_FILE
         self.mpd_state_synced = None       # mtime of the state file last flushed
         self.mpd_state_next = 0.0
@@ -993,6 +1024,12 @@ class Arbiter:
         playing = {s.name: bool(s.playing()) for s in self.sources}
         excl = exclusive()
         action = 'stop' if excl else self.preempt_action
+        self.check_players_restart()
+        if self.held and time.monotonic() > self.held_until:
+            log(f'switch resume: gave up on {self.held}, the DAC did not come back')
+            self.held = ''
+            if write_last_playing(self.last_path, ''):    # a later DAC return starts nothing
+                self.recorded = ''
         if self.boot_resume:
             self.resume_at_boot(playing)
 
@@ -1057,6 +1094,9 @@ class Arbiter:
                 continue
             if playing.get(winner) or not w.ended():
                 continue
+            if self.boot_resume or self.held:
+                continue    # a restart ends every session: the pending resume decides
+
             self.drop(path)
             if any(playing.values()):
                 log(f'{victim}: not resumed, another source is playing')
@@ -1089,34 +1129,65 @@ class Arbiter:
         self.mpd_state_synced = mtime
         self.mpd_state_next = now + MPD_STATE_SYNC_SECS
 
+    def check_players_restart(self):
+        """The audio script restarted the players (see the module doc): resume what
+        played, or hold it while the DAC is gone."""
+        mtime, note = read_players_restart(self.restart_path)
+        if mtime is None or mtime == self.restart_seen:
+            return
+        self.restart_seen = mtime
+        if not RESUME_AFTER_SWITCH:
+            return
+        target, prev = note.get('TARGET', ''), note.get('PREV', '')
+        recorded = self.recorded if self.recorded in self.by_name else ''
+        name = self.boot_resume or self.held or recorded
+        if not name:
+            log(f'players restarted for {target or "?"}: nothing was playing')
+            return
+        now = time.monotonic()
+        if target == 'onboard' and prev not in ('', 'onboard'):
+            self.held, self.held_until, self.boot_resume = name, now + DAC_RESUME_SECS, ''
+            log(f'players restarted: card {prev} is gone, {name} waits for it '
+                f'(up to {int(DAC_RESUME_SECS)} s)')
+            return
+        self.held = ''
+        self.boot_resume, self.resume_label = name, 'switch'
+        self.boot_deadline, self.boot_tries = now + BOOT_RESUME_SECS, 0
+        log(f'players restarted for {target}: resuming {name} when it is ready')
+
     def resume_at_boot(self, playing):
-        """Start-up: resume what played before the power went (see the module doc)."""
-        name = self.boot_resume
+        """Start-up (or after a player restart): resume what played before (see the module doc)."""
+        name, label = self.boot_resume, self.resume_label
         if any(playing.values()):
             on = ', '.join(n for n, p in playing.items() if p)
-            log(f'start-up resume: {on} playing' if self.boot_tries else
-                f'start-up resume: not needed, {on} already playing')
+            log(f'{label} resume: {on} playing' if self.boot_tries else
+                f'{label} resume: not needed, {on} already playing')
             self.boot_resume = ''
             return
         if time.monotonic() > self.boot_deadline or self.boot_tries >= BOOT_RESUME_TRIES:
-            log(f'start-up resume: gave up on {name}')
+            log(f'{label} resume: gave up on {name}')
             self.boot_resume = ''
             return
         src = self.by_name[name]
         if src.can_resume() and self.command(src, 'resume'):
             self.boot_tries += 1
-            log(f'start-up resume: {name} (attempt {self.boot_tries})')
+            log(f'{label} resume: {name} (attempt {self.boot_tries})')
 
     def record_last(self, playing):
         """Keep LAST_PLAYING current: the winner among the playing sources, or ''
-        once nothing has played for IDLE_RECORD_SECS. Untouched while the
-        start-up resume is pending."""
+        once nothing has played for IDLE_RECORD_SECS. Untouched while a resume
+        is pending or a source waits for its DAC."""
         if self.boot_resume:
             return
         active = [s for s in self.sources if playing[s.name]]
         if active:
             self.idle_since = None
             want = max(active, key=lambda s: self.started[s.name]).name
+            if self.held:
+                log(f'switch resume: {want} started, {self.held} no longer waits for the DAC')
+                self.held = ''
+        elif self.held:
+            return
         else:
             now = time.monotonic()
             if self.idle_since is None:
