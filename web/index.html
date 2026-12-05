@@ -525,7 +525,7 @@ function renderBt(bt) {
   card.hidden = false;
   const st = $('bt-state'); st.textContent = '';
   if (!bt.installed) {
-    st.append(el('p', {class: 'muted'}, 'Not installed: apt-get install bluez bluez-alsa-utils libasound2-plugin-bluez, then enable streamer-bt (see the README).'));
+    st.append(el('p', {class: 'muted'}, 'Not installed: apt-get install bluez bluez-alsa-utils libasound2-plugin-bluez, then enable streamer-bt (see docs/audio.md, Bluetooth headphones).'));
     $('btScan').hidden = true; return;
   }
   $('btScan').hidden = false;
