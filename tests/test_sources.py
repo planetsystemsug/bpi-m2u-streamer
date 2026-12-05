@@ -35,7 +35,7 @@ def load_module(name, path):
 class Env:
     """Temp dirs + environment for one DRYRUN arbiter instance."""
 
-    def __init__(self, auto_resume=False):
+    def __init__(self, auto_resume=False, last_playing=None):
         self.tmp = Path(tempfile.mkdtemp(prefix='srcev-'))
         self.fix = self.tmp / 'fixtures'
         self.display = self.tmp / 'display'
@@ -48,7 +48,10 @@ class Env:
             'STREAMER_SOURCE_DRYRUN': '1', 'STREAMER_SOURCE_FIXTURES': str(self.fix),
             'STREAMER_SOURCE_DISPLAY_DIR': str(self.display), 'STREAMER_SOURCE_FLAG_DIR': str(self.flags),
             'STREAMER_SQUEEZELITE_CONF': str(self.conf), 'STREAMER_SOURCE_PREEMPT': 'pause',
+            'STREAMER_LAST_PLAYING': str(self.tmp / 'last-playing.json'),
         })
+        if last_playing is not None:
+            (self.tmp / 'last-playing.json').write_text(json.dumps({'source': last_playing}))
         self.mod = load_module('streamer_source_event', ROOT / 'bin' / 'streamer-source-event')
         self.mod.CMD_GAP = 0.0
         self.logs = []
@@ -277,6 +280,99 @@ class ArbiterTest(unittest.TestCase):
         summary = json.loads(lines[-1])
         self.assertEqual(summary['flags'], ['mpd-paused-by-lms'])
         self.assertEqual(e.state('lms.json')['title'], 'Says')
+
+
+class BootResumeTest(unittest.TestCase):
+    """Resume after power loss: LAST_PLAYING is kept and replayed at start-up."""
+
+    def make(self, last):
+        self.env = Env(last_playing=last)
+        self.addCleanup(self.env.close)
+        return self.env
+
+    def last(self, e):
+        return json.loads((e.tmp / 'last-playing.json').read_text())['source']
+
+    def test_records_the_playing_source(self):
+        e = self.make(None)
+        e.set(mpd='playing')
+        e.tick()
+        self.assertEqual(self.last(e), 'mpd')
+        e.set(mpd='paused', lms='local-album')       # LMS started: it is the one playing now
+        e.tick()
+        self.assertEqual(self.last(e), 'lms')
+
+    def test_nothing_recorded_only_after_idle_delay(self):
+        e = self.make(None)
+        e.set(lms='local-album')
+        e.tick()
+        e.set(lms='stopped')
+        e.tick()                                       # a clean shutdown looks like this
+        self.assertEqual(self.last(e), 'lms')
+        e.arb.idle_since -= e.mod.IDLE_RECORD_SECS
+        e.tick()
+        self.assertEqual(self.last(e), '')
+
+    def test_resumes_mpd(self):
+        e = self.make('mpd')
+        e.set(mpd='paused')                            # restore_paused: MPD waits at its position
+        e.tick()
+        self.assertEqual(e.commands(), [MPD_PLAY])
+        e.set(mpd='playing')
+        e.tick()
+        self.assertEqual(e.commands(), [])
+        self.assertEqual(e.arb.boot_resume, '')
+
+    def test_waits_for_lms_player(self):
+        e = self.make('lms')
+        e.set(lms='disconnected')
+        e.tick()
+        self.assertEqual(e.commands(), [])             # not connected yet: keep waiting
+        self.assertEqual(self.last(e), 'lms')          # and keep the record meanwhile
+        e.set(lms='stopped')
+        e.tick()
+        self.assertEqual(e.commands(), ['lms ' + json.dumps([MAC, ['play']])])
+
+    def test_lms_paused_is_unpaused(self):
+        e = self.make('lms')
+        e.set(lms='paused')
+        e.tick()
+        self.assertEqual(e.commands(), [LMS_RESUME])
+
+    def test_not_when_something_already_plays(self):
+        e = self.make('lms')
+        e.set(mpd='playing')
+        e.tick()
+        self.assertEqual(e.commands(), [])
+        self.assertEqual(e.arb.boot_resume, '')
+        self.assertEqual(self.last(e), 'mpd')
+
+    def test_nothing_recorded_no_resume(self):
+        e = self.make('')
+        e.set(mpd='paused')
+        e.tick()
+        self.assertEqual(e.commands(), [])
+
+    def test_gives_up(self):
+        e = self.make('spotify')
+        e.set(spotify=None)                            # Soloist never logs in
+        e.arb.boot_deadline = 0
+        e.tick()
+        self.assertEqual(e.commands(), [])
+        self.assertEqual(e.arb.boot_resume, '')
+
+    def test_switched_off(self):
+        os.environ['STREAMER_RESUME_ON_BOOT'] = '0'
+        self.addCleanup(os.environ.pop, 'STREAMER_RESUME_ON_BOOT')
+        e = self.make('mpd')
+        e.set(mpd='paused')
+        e.tick()
+        self.assertEqual(e.commands(), [])
+
+    def test_mpd_conf_restores_paused(self):
+        conf = (ROOT / 'mpd' / 'mpd.conf').read_text()
+        self.assertRegex(conf, r'(?m)^restore_paused\s+"yes"')
+        self.assertRegex(conf, r'(?m)^state_file_interval\s+"\d+"')
 
 
 class LmsFieldsTest(unittest.TestCase):

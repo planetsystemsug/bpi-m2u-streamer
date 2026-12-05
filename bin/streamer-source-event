@@ -36,6 +36,17 @@ once it is free (PulseAudio is told to retry). If MPD reports "device busy"
 because the user started it while another player holds the DAC, the others are
 stopped and MPD is started again once the device is free.
 
+Resume after power loss: the source that is playing is recorded in
+LAST_PLAYING (only when it changes, fsynced, so a box that is simply unplugged
+keeps it). "Nothing plays" is recorded only after IDLE_RECORD_SECS, so the
+moment of a clean shutdown (this service stops before the players) or a short
+gap between tracks never clears it. At start-up the recorded source is resumed
+as soon as it can take the command (MPD answers, LMS sees the player, Soloist is
+logged in), unless something already plays; it gives up after
+BOOT_RESUME_SECS. MPD comes up paused at its saved song and position
+(restore_paused in mpd.conf), so only this decides whether it plays.
+STREAMER_RESUME_ON_BOOT=0 in /etc/default/streamer-source turns it off.
+
 Adding a source: subclass Source, implement poll/playing/ended/pause/resume
 (and stop/snapshot if useful), add it to make_sources(). Nothing else changes.
 
@@ -75,6 +86,11 @@ AUDIO_MARKER = os.environ.get('STREAMER_AUDIO_MARKER', '/run/streamer-audio-acti
 SND_PROC = os.environ.get('STREAMER_SND_PROC', '/proc/asound')
 DEVICE_WAIT_SECS = 5.0
 PULSE_ENV = dict(os.environ, PULSE_SERVER='unix:/run/pulse/native')
+LAST_PLAYING = os.environ.get('STREAMER_LAST_PLAYING', '/var/lib/streamer/last-playing.json')
+RESUME_ON_BOOT = os.environ.get('STREAMER_RESUME_ON_BOOT', '1').lower() not in ('0', 'no', 'off', 'false')
+IDLE_RECORD_SECS = 6.0     # nothing must play this long before "nothing" is recorded
+BOOT_RESUME_SECS = 120.0   # give up the start-up resume after this long
+BOOT_RESUME_TRIES = 3
 
 
 def log(msg):
@@ -211,6 +227,44 @@ def write_state(path, payload, force=False):
         return False
 
 
+def read_last_playing(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return str(json.load(f).get('source') or '')
+    except (OSError, ValueError, AttributeError):
+        return ''
+
+
+def write_last_playing(path, name):
+    """Atomic and fsynced (file and directory): the box may lose power any time."""
+    d = os.path.dirname(path) or '.'
+    try:
+        os.makedirs(d, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(prefix='.last-', dir=d)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                json.dump({'source': name, 'since': int(time.time())}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(temp_name, 0o644)
+            os.replace(temp_name, path)
+        finally:
+            try:
+                os.unlink(temp_name)
+            except FileNotFoundError:
+                pass
+        dfd = os.open(d, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+        log(f'last playing: {name or "nothing"}')
+        return True
+    except OSError as exc:
+        log(f'last playing: write failed ({path}): {exc}')
+        return False
+
+
 # --- sources ------------------------------------------------------------------
 
 class Source:
@@ -256,6 +310,10 @@ class Source:
         """Display payload for state_file (None = nothing to write)."""
         return None
 
+    def can_resume(self):
+        """Start-up resume: the player is up and would act on resume()."""
+        return False
+
 
 class Mpd(Source):
     name = 'mpd'
@@ -263,13 +321,16 @@ class Mpd(Source):
     def __init__(self, flag_dir=None):
         self.state = 'stop'
         self.error = ''
+        self.up = False
         self.resume_file = os.path.join(flag_dir or FLAG_DIR, 'mpd-resume.json')
 
     def poll(self):
         if DRY:
-            out = fixture('mpc-status.txt') or ''
+            out = fixture('mpc-status.txt')
+            self.up, out = out is not None, out or ''
         else:
             rc, out = run(['mpc', 'status'], mutate=False)
+            self.up = rc == 0
         self.error = ''
         for line in out.splitlines():
             if line.startswith('ERROR:'):
@@ -289,6 +350,9 @@ class Mpd(Source):
 
     def auto_resume(self):
         return True
+
+    def can_resume(self):
+        return self.up
 
     def pause(self):
         run(['mpc', '-q', 'pause'])
@@ -423,6 +487,9 @@ class Spotify(Source):
 
     def resume(self):
         self._ctl('play')
+
+    def can_resume(self):
+        return self.cur['logged_in']
 
     def display_state(self):
         c = self.cur
@@ -799,7 +866,14 @@ class Lms(Source):
         self.rpc(['pause', '1'])
 
     def resume(self):
+        if self.ok and str(self.res.get('power', 1)) in ('0', 'False'):
+            self.rpc(['power', '1'])
+            self.rpc(['play'])
+            return
         self.rpc(['play'] if self.mode() == 'stop' else ['pause', '0'])
+
+    def can_resume(self):
+        return self.connected()
 
     def stop(self):
         self.rpc(['stop'])
@@ -835,6 +909,14 @@ class Arbiter:
         self.last_cmd = {}
         self.last_write = {}
         self.seq = 0
+        self.last_path = LAST_PLAYING
+        self.recorded = read_last_playing(self.last_path)
+        self.idle_since = None
+        self.boot_resume = self.recorded if RESUME_ON_BOOT and self.recorded in self.by_name else ''
+        self.boot_deadline = time.monotonic() + BOOT_RESUME_SECS
+        self.boot_tries = 0
+        if self.boot_resume:
+            log(f'last playing before start-up: {self.boot_resume}; resuming it when it is ready')
 
     def flag_path(self, victim, winner):
         return os.path.join(self.flag_dir, f'{victim}-paused-by-{winner}')
@@ -869,6 +951,8 @@ class Arbiter:
         playing = {s.name: bool(s.playing()) for s in self.sources}
         excl = exclusive()
         action = 'stop' if excl else self.preempt_action
+        if self.boot_resume:
+            self.resume_at_boot(playing)
 
         # Exclusive: a player that was started while another holds the DAC reports
         # "device busy". The user wants it now: stop the others, then retry it.
@@ -939,8 +1023,47 @@ class Arbiter:
                 v.resume()
 
         self.was = playing
+        self.record_last(playing)
         self.write_states()
         return playing
+
+    def resume_at_boot(self, playing):
+        """Start-up: resume what played before the power went (see the module doc)."""
+        name = self.boot_resume
+        if any(playing.values()):
+            on = ', '.join(n for n, p in playing.items() if p)
+            log(f'start-up resume: {on} playing' if self.boot_tries else
+                f'start-up resume: not needed, {on} already playing')
+            self.boot_resume = ''
+            return
+        if time.monotonic() > self.boot_deadline or self.boot_tries >= BOOT_RESUME_TRIES:
+            log(f'start-up resume: gave up on {name}')
+            self.boot_resume = ''
+            return
+        src = self.by_name[name]
+        if src.can_resume() and self.command(src, 'resume'):
+            self.boot_tries += 1
+            log(f'start-up resume: {name} (attempt {self.boot_tries})')
+
+    def record_last(self, playing):
+        """Keep LAST_PLAYING current: the winner among the playing sources, or ''
+        once nothing has played for IDLE_RECORD_SECS. Untouched while the
+        start-up resume is pending."""
+        if self.boot_resume:
+            return
+        active = [s for s in self.sources if playing[s.name]]
+        if active:
+            self.idle_since = None
+            want = max(active, key=lambda s: self.started[s.name]).name
+        else:
+            now = time.monotonic()
+            if self.idle_since is None:
+                self.idle_since = now
+            if now - self.idle_since < IDLE_RECORD_SECS:
+                return
+            want = ''
+        if want != self.recorded and write_last_playing(self.last_path, want):
+            self.recorded = want
 
     def write_states(self):
         for s in self.sources:

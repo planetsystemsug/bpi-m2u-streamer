@@ -29,7 +29,9 @@
 # mpd user can actually open the target's playback and control devices
 # (whichever event gets there first does it; a marker file in /run, which also
 # records mode, rate and format, prevents repeat restarts). Modes
-# add/remove/scan all do the same thing.
+# add/remove/scan all do the same thing, except that add/remove (udev) never
+# wait for the device: udev runs a card's child events only after the card's
+# own event has finished, so any wait there is a wait for itself.
 #
 # The lock is only held for the short read/write sections, never while waiting
 # for the device to become ready, so parallel udev workers don't queue up
@@ -449,8 +451,8 @@ need=0
 flock -u 9
 
 # Players hold open ALSA handles, so they must be restarted when the card,
-# mode, rate or format changes. Wait (up to ~30 s) until the mpd user can
-# actually use the target; if that never happens this run, a later event will
+# mode, rate or format changes. Wait (scan/reload: up to ~30 s; udev: see below)
+# until the mpd user can actually use the target; if that never happens this run, a later event will
 # retry. Shared: play a few frames into the dmix (works while old players
 # still run, because each configuration has its own dmix). Exclusive: the old
 # players may hold the card right now, so only check that the device nodes are
@@ -471,7 +473,22 @@ else
     [ -n "$BT_MAC" ] && probe="true"
 fi
 [ -n "$ctl" ] && probe="$probe && amixer -c $hw sget '$ctl' >/dev/null"
-while [ $i -lt 60 ]; do
+# Inside a udev event (add/remove) never wait: udev holds back the events of the
+# card's child devices (pcmC*D*p, controlC*) until this one finishes, and it is
+# those events that give /dev/snd/* their audio group permissions. Waiting here
+# waits for ourselves; at boot that cost the full 30 s timeout before any player
+# started. Probe once; if the device is not usable yet, leave the waiting to a
+# transient unit outside udev (the child events usually get there first anyway).
+max_tries=60
+if [ "$ACTION" = add ] || [ "$ACTION" = remove ]; then
+    if ! runuser -u mpd -- bash -c "$probe" 2>/dev/null; then
+        systemd-run --quiet --no-block --collect --unit="streamer-audio-wait-${SEQNUM:-$$}" \
+            /usr/local/bin/streamer-audio-default.sh scan 2>/dev/null || true
+        exit 0
+    fi
+    ready=1; max_tries=0
+fi
+while [ $i -lt $max_tries ]; do
     runuser -u mpd -- bash -c "$probe" 2>/dev/null && { ready=1; break; }
     i=$((i+1))
     sleep 0.5

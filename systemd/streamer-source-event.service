@@ -1,6 +1,11 @@
 [Unit]
 Description=Source arbiter (MPD/Spotify/LMS: last one started wins) + display state
-After=soloist.service squeezelite.service mpd.service network-online.target
+# Not After=mpd.service: MPD can take a while (a missing music disk costs it 10 s)
+# and the start-up resume of LMS or Spotify should not wait for it; MPD is polled
+# like any other source and counts as "not up" until it answers. At shutdown this
+# unit may now stop after MPD; recording "nothing plays" waits IDLE_RECORD_SECS,
+# so the last source is still kept.
+After=soloist.service squeezelite.service network-online.target
 
 [Service]
 # Optional: STREAMER_SOURCE_PREEMPT=stop (pre-empted players stop instead of pause).
