@@ -42,6 +42,7 @@
 | [docs/audio.md](docs/audio.md) | Audio routing and DAC hotplug, sound quality modes, volume, equalizer, room EQ with REW and CamillaDSP, Bluetooth headphones |
 | [docs/display.md](docs/display.md) | Panel overlay, touch button, what the display shows, idle screen, boot splash |
 | [docs/control.md](docs/control.md) | Setup web UI, display menu, setup hotspot, IR remote |
+| [docs/power-loss-test.md](docs/power-loss-test.md) | Pull-the-plug test of the resume after power loss (script `tools/power-loss-test.sh`); still to run on the production box |
 | [docs/files.md](docs/files.md) | Every file in this repository: where it is deployed and what it does |
 | [docs/plans/](docs/plans/) | Feature plans with their status, open points and the decisions behind them |
 

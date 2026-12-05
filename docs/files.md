@@ -39,5 +39,6 @@
 | `docs/img/` | not deployed | README images (boot splash, logo), rendered from the same drawing code the box uses; the screensaver source picture |
 | `deploy/screensaver.png` | `/opt/music-display/` | The display's idle-screen picture |
 | `deploy/backup/` | not deployed | Old one-off display fix and setup scripts, kept for reference |
+| `tools/power-loss-test.sh` | `/usr/local/bin/` (for the test only) | Power-loss resume test on the box: `arm [--reset]` before the cut, `check` after the boot; see [power-loss-test.md](power-loss-test.md) |
 | `tools/check_flac.sh` | not deployed | Checks FLAC files for corruption (`flac -t`, ffmpeg as fallback), optionally writes a checksum manifest; runs on any machine |
 | `case/` | not deployed | 3D-printed case: OpenSCAD source and STL files for base and lid |
