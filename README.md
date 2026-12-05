@@ -110,9 +110,9 @@ flowchart LR
 
 ## Power-off and boot
 
-The box can simply be unplugged. The root filesystem is journaled ext4 (`commit=15` in `/etc/fstab`, so at most ~15 s of writes are at risk), and `/var/log` lives in RAM (zram), so logs cost no eMMC writes. The music disk is only written when the library database is updated or files are copied; do not unplug during such a change.
+The box can simply be unplugged. The root filesystem is journaled ext4, so it stays consistent, but Armbian writes changed data back only every 120 s (`commit=120` in `/etc/fstab`, `vm.dirty_expire_centisecs = 12000` in its tuning profile): a file written in the last two minutes before the power goes can come back empty. Everything the resume needs is therefore flushed explicitly (see below); after changing settings or installing files, wait two minutes or run `sync` before pulling the plug. `/var/log` lives in RAM (zram), so logs cost no eMMC writes. The music disk is only written when the library database is updated or files are copied; do not unplug during such a change.
 
-After the next boot, the source that was playing when the power went starts again: MPD at its song and position (up to 15 s old), LMS and Spotify from their servers' state. Pausing or stopping before unplugging is remembered too ([details](docs/players.md#last-one-started-wins)). Measured on the test box with a hard reset (2026-12-05): players ready 19 s and LMS playing again 33 s after power-on.
+After the next boot, the source that was playing when the power went starts again: MPD at its song and position (up to about 30 s old), LMS and Spotify from their servers' state. Pausing or stopping before unplugging is remembered too ([details](docs/players.md#last-one-started-wins)). Measured on the test box with a hard reset (2026-12-05): players ready 19 s after power-on, LMS playing again at 33 s, MPD playing again at 31 s at the saved song and position.
 
 A clean shutdown: a short press of the board's power button, the display menu, the web UI (System tab) or `poweroff`.
 
@@ -135,10 +135,10 @@ bash tests/run.sh                       # offline checks, on any Linux machine
 
 Built and tested on a separate test box (USB DAC Topping MX3s, panel, LMS); the production box gets changes only after that. Verified on hardware:
 
-- **2026-12-05**: boot to music after a hard reset in 33 s (was 70 s), LMS back on its own; Soloist skipped cleanly without an API key.
+- **2026-12-05**: boot to music after a hard reset in about 31-33 s (was 70 s); resume after power loss for MPD (song and position) and LMS; MPD from the SD-card library; Soloist skipped cleanly without an API key.
 - **2026-12-03**: squeezelite playing from an LMS through the USB DAC.
 - **2026-12-01/02**: Bluetooth headphones (SBC, then LDAC with Wi-Fi off); screensaver picture on the panel.
 - **2026-11-30**: NEON build of the equalizer (5.3 % → 2.3 % of one core at 96 kHz).
 - **2026-11-20** (production box): MPD and Spotify Connect end to end through a USB amp, DAC hotplug in both directions while playing, PulseAudio system mode.
 
-Not yet verified on hardware: MPD and Spotify resume after power loss, room EQ, the setup hotspot from a phone, and bit-perfect hand-over in every direction. The open points of each feature are listed in its plan in [docs/plans/](docs/plans/).
+Not yet verified on hardware: Spotify resume after power loss, room EQ, the setup hotspot from a phone, and bit-perfect hand-over in every direction. The open points of each feature are listed in its plan in [docs/plans/](docs/plans/).

@@ -49,6 +49,7 @@ class Env:
             'STREAMER_SOURCE_DISPLAY_DIR': str(self.display), 'STREAMER_SOURCE_FLAG_DIR': str(self.flags),
             'STREAMER_SQUEEZELITE_CONF': str(self.conf), 'STREAMER_SOURCE_PREEMPT': 'pause',
             'STREAMER_LAST_PLAYING': str(self.tmp / 'last-playing.json'),
+            'STREAMER_MPD_STATE': str(self.tmp / 'mpd-state'),
         })
         if last_playing is not None:
             (self.tmp / 'last-playing.json').write_text(json.dumps({'source': last_playing}))
@@ -368,6 +369,44 @@ class BootResumeTest(unittest.TestCase):
         e.set(mpd='paused')
         e.tick()
         self.assertEqual(e.commands(), [])
+
+    def test_flags_from_before_boot_are_dropped(self):
+        # Power lost while MPD had paused LMS (auto-resume on): after boot MPD looks
+        # "ended" at first, which must not resume LMS over the start-up resume of MPD.
+        e = Env(auto_resume=True, last_playing='mpd')
+        self.addCleanup(e.close)
+        old = e.flags / 'lms-paused-by-mpd'
+        old.write_text('')
+        os.utime(old, (1, 1))                          # long before this boot
+        new = e.flags / 'mpd-paused-by-spotify'
+        new.write_text('')                             # this boot: kept
+        e.arb = e.mod.Arbiter(e.mod.make_sources())
+        self.assertEqual(e.flag_names(), ['mpd-paused-by-spotify'])
+        new.unlink()
+        e.set(mpd='paused', lms='paused')
+        e.tick()
+        self.assertEqual(e.commands(), [MPD_PLAY])
+
+    def test_mpd_state_file_flushed_when_rewritten(self):
+        e = self.make(None)
+        synced = []
+        e.mod.fsync_path = synced.append
+        st = e.tmp / 'mpd-state'
+        e.set(mpd='playing')
+        e.tick()
+        self.assertEqual(synced, [])                   # no state file yet
+        st.write_text('state: play\n')
+        e.tick()
+        self.assertEqual(synced, [str(st)])
+        e.tick()
+        self.assertEqual(len(synced), 1)               # unchanged: no flush
+        st.write_text('state: pause\n')
+        os.utime(st, ns=(1, 2))
+        e.tick()
+        self.assertEqual(len(synced), 1)               # rate limit
+        e.arb.mpd_state_next = 0
+        e.tick()
+        self.assertEqual(len(synced), 2)
 
     def test_mpd_conf_restores_paused(self):
         conf = (ROOT / 'mpd' / 'mpd.conf').read_text()

@@ -91,6 +91,12 @@ RESUME_ON_BOOT = os.environ.get('STREAMER_RESUME_ON_BOOT', '1').lower() not in (
 IDLE_RECORD_SECS = 6.0     # nothing must play this long before "nothing" is recorded
 BOOT_RESUME_SECS = 120.0   # give up the start-up resume after this long
 BOOT_RESUME_TRIES = 3
+# MPD's state file (song, position, play/pause) is written every state_file_interval
+# but never fsynced, and Armbian writes dirty data back only after 120 s
+# (commit=120, vm.dirty_expire_centisecs=12000): after a power cut it was found
+# empty. Flush it whenever MPD has rewritten it, at most every MPD_STATE_SYNC_SECS.
+MPD_STATE_FILE = os.environ.get('STREAMER_MPD_STATE', '/var/lib/mpd/state')
+MPD_STATE_SYNC_SECS = 15.0
 
 
 def log(msg):
@@ -225,6 +231,20 @@ def write_state(path, payload, force=False):
     except Exception as exc:
         log('state write failed (%s): %s' % (path, exc))
         return False
+
+
+def fsync_path(path):
+    """fsync a file and its directory (works on a read-only descriptor)."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    dfd = os.open(os.path.dirname(path) or '.', os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
 
 
 def read_last_playing(path):
@@ -915,8 +935,30 @@ class Arbiter:
         self.boot_resume = self.recorded if RESUME_ON_BOOT and self.recorded in self.by_name else ''
         self.boot_deadline = time.monotonic() + BOOT_RESUME_SECS
         self.boot_tries = 0
+        self.mpd_state_path = MPD_STATE_FILE
+        self.mpd_state_synced = None       # mtime of the state file last flushed
+        self.mpd_state_next = 0.0
         if self.boot_resume:
             log(f'last playing before start-up: {self.boot_resume}; resuming it when it is ready')
+        self.drop_stale_flags()
+
+    def drop_stale_flags(self):
+        """Pause flags from before this boot describe a session that is gone: right
+        after start-up every source looks "ended", so they would resume a victim
+        (LMS paused by MPD) on top of the start-up resume. A restart of this
+        service within the same boot keeps them."""
+        try:
+            with open('/proc/uptime') as f:
+                booted = time.time() - float(f.read().split()[0])
+        except (OSError, ValueError, IndexError):
+            return
+        for victim, winner, path in self.flags():
+            try:
+                if os.path.getmtime(path) < booted:
+                    log(f'{victim}: dropping pause flag from before this boot ({winner})')
+                    self.drop(path)
+            except OSError:
+                pass
 
     def flag_path(self, victim, winner):
         return os.path.join(self.flag_dir, f'{victim}-paused-by-{winner}')
@@ -1024,8 +1066,28 @@ class Arbiter:
 
         self.was = playing
         self.record_last(playing)
+        self.sync_mpd_state()
         self.write_states()
         return playing
+
+    def sync_mpd_state(self):
+        """Make MPD's own state file survive a power cut (see MPD_STATE_FILE)."""
+        now = time.monotonic()
+        if now < self.mpd_state_next:
+            return
+        try:
+            mtime = os.stat(self.mpd_state_path).st_mtime_ns
+        except OSError:
+            return
+        if mtime == self.mpd_state_synced:
+            return
+        try:
+            fsync_path(self.mpd_state_path)
+        except OSError as exc:
+            log(f'mpd: state file sync failed: {exc}')
+            return
+        self.mpd_state_synced = mtime
+        self.mpd_state_next = now + MPD_STATE_SYNC_SECS
 
     def resume_at_boot(self, playing):
         """Start-up: resume what played before the power went (see the module doc)."""
