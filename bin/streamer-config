@@ -1814,10 +1814,9 @@ def player_set_name(name):
 def spotify_state():
     rc, active = sh(['systemctl', 'is-active', 'soloist'])
     rc2, enabled = sh(['systemctl', 'is-enabled', 'soloist'])
-    try:
-        key_stored = any(Path(SOLOIST_DATA).iterdir())
-    except OSError:
-        key_stored = False
+    # Soloist creates .device_id and crashpad/ even when it fails for lack of a key,
+    # so only the key file itself counts (soloist.service has the same condition).
+    key_stored = Path(SOLOIST_DATA, 'credentials', 'api_key').is_file()
     return {'active': active == 'active', 'enabled': enabled == 'enabled', 'key_stored': key_stored,
             'name': player_name()}
 

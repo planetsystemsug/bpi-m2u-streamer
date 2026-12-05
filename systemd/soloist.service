@@ -2,6 +2,10 @@
 Description=Spotify Soloist Connect player (BPi-M2U-Streamer)
 After=network-online.target sound.target streamer-audio-default.service streamer-pulseaudio.service
 Wants=network-online.target streamer-pulseaudio.service
+# Enabled by default. Without an API key Soloist exits at once ("API key setup is
+# incomplete") and would restart every 5 s forever: skip the unit cleanly instead
+# until the key is stored (web UI, Spotify tab, or "soloist setup-api-key").
+ConditionPathExists=/var/lib/soloist/credentials/api_key
 
 [Service]
 User=soloist

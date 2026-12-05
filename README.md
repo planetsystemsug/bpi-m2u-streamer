@@ -289,7 +289,7 @@ systemctl daemon-reload
 /usr/local/bin/streamer-audio-default.sh scan
 systemctl enable --now mpd avahi-daemon streamer-audio-default \
     streamer-pulseaudio streamer-source-event streamer-soloist-update.timer streamer-ir streamer-config \
-    streamer-eq-restore
+    streamer-eq-restore soloist
 
 # music dir (must be world-readable)
 mkdir -p /mnt/music_library
@@ -307,7 +307,7 @@ bash deploy/deploy_music_display.sh
 bash deploy/install_bootsplash.sh
 ```
 
-`soloist.service` stays disabled until an API key is stored (next section).
+`soloist.service` is enabled but does not start until an API key is stored (next section): it has `ConditionPathExists=/var/lib/soloist/credentials/api_key`, so without the key systemd skips it at boot instead of restarting a failing Soloist every 5 s.
 
 ## Spotify setup (one-time, per controlling account)
 
