@@ -593,7 +593,7 @@ def lms_config(path=SQUEEZELITE_CONF):
     host, port = env.get('SB_SERVER_IP', ''), env.get('LMS_HTTP_PORT', '') or '9000'
     if ':' in host and host.count(':') == 1:      # "host:port" from hand edits: the port is slimproto's
         host = host.split(':')[0]
-    return {'name': read_env_file(PLAYER_ENV).get('PLAYER_NAME') or 'ClairesStreamer',
+    return {'name': read_env_file(PLAYER_ENV).get('PLAYER_NAME') or 'BPi-M2U-Streamer',
             'mac': mac.lower() if MAC_RE.match(mac) else derived_mac(),
             'server': host, 'http_port': int(port) if port.isdigit() else 9000,
             'auto_resume': env.get('LMS_AUTO_RESUME', '0') in ('1', 'yes', 'true', 'on')}

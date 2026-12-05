@@ -4,4 +4,4 @@
 # here. The setup web UI (tab System, "Player name") rewrites this file and
 # restarts both services.
 # Letters, digits, - and _ only (no spaces: Soloist takes it on its command line).
-PLAYER_NAME="ClairesStreamer"
+PLAYER_NAME="BPi-M2U-Streamer"

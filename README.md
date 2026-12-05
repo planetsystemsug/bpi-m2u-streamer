@@ -21,7 +21,7 @@
 - **Spotify Connect** via the official Spotify Soloist client; any Premium account can play to it from the normal Spotify app.
 - **Local library** (FLAC, MP3, …) from `/mnt/music_library`, served by MPD and controllable from any MPD client app or `mpc`.
 - **LMS player** (optional): squeezelite makes the box a player for a Lyrion Music Server elsewhere on the LAN.
-- **One name everywhere**: Spotify and LMS show the box under the same player name (`PLAYER_NAME`, default `ClairesStreamer`).
+- **One name everywhere**: Spotify and LMS show the box under the same player name (`PLAYER_NAME`, default `BPi-M2U-Streamer`).
 - **Last one started wins**: starting one source pauses the others; MPD resumes when the source that paused it ends.
 - **Resume after power loss**: the box can simply be unplugged; whatever was playing starts again after the next boot.
 - **USB DAC hotplug**: the output follows the USB DAC when it is plugged in and falls back to onboard audio when it is not; playback continues on the new card.

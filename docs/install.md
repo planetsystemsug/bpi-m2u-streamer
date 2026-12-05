@@ -100,7 +100,7 @@ Optional parts, each with its own install steps: [LMS / Squeezelite](players.md#
    systemctl enable --now soloist
    ```
 
-3. On a phone on the same LAN, open Spotify and pick the player name (`PLAYER_NAME` in `/etc/default/streamer-player`, default `ClairesStreamer`) in the device picker. The session is stored in `/var/lib/soloist` and restored across reboots.
+3. On a phone on the same LAN, open Spotify and pick the player name (`PLAYER_NAME` in `/etc/default/streamer-player`, default `BPi-M2U-Streamer`) in the device picker. The session is stored in `/var/lib/soloist` and restored across reboots.
 
 To pair a different account later: stop `soloist`, run `. /etc/default/streamer-player; runuser -u soloist -- /usr/local/bin/soloist -n "$PLAYER_NAME" -D /var/lib/soloist --pair`, pick the device in the app, then start the service again.
 

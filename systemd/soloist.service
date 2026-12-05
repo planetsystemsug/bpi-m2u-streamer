@@ -12,7 +12,7 @@ User=soloist
 Group=audio
 Environment=PULSE_SERVER=unix:/run/pulse/native
 # The player name is shared with squeezelite: PLAYER_NAME in /etc/default/streamer-player.
-Environment=PLAYER_NAME=ClairesStreamer
+Environment=PLAYER_NAME=BPi-M2U-Streamer
 EnvironmentFile=-/etc/default/streamer-player
 ExecStartPre=/bin/rm -f /var/lib/streamer/mpd-paused-by-spotify
 ExecStart=/usr/local/bin/soloist -n ${PLAYER_NAME} -D /var/lib/soloist -C /var/cache/soloist -z 1024 -i 100 -w 127.0.0.1:8934

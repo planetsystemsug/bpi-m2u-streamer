@@ -646,7 +646,8 @@ class ConfigTest(unittest.TestCase):
                     'STREAMER_MACHINE_ID_FILE': str(self.mid), 'STREAMER_LMS_STATE': str(self.tmp / 'lms.json'),
                     'STREAMER_CONFIG_STATE': str(self.tmp / 'state'),
                     'STREAMER_PLAYER_ENV': str(self.tmp / 'streamer-player'),
-                    'STREAMER_SOLOIST_ENV': str(self.tmp / 'streamer-soloist')}
+                    'STREAMER_SOLOIST_ENV': str(self.tmp / 'streamer-soloist'),
+                    'STREAMER_SOLOIST_UNIT': str(self.tmp / 'soloist.service')}
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -668,7 +669,7 @@ class ConfigTest(unittest.TestCase):
         r = self.cli('lms-state')
         self.assertEqual(r.returncode, 0, r.stderr)
         st = json.loads(r.stdout)
-        self.assertEqual(st['name'], 'ClairesStreamer')
+        self.assertEqual(st['name'], 'BPi-M2U-Streamer')
         self.assertEqual(st['server'], '')
         self.assertEqual(st['idle_close'], '5')
         self.assertFalse(st['auto_resume'])
@@ -708,7 +709,7 @@ class ConfigTest(unittest.TestCase):
         w = subprocess.run(['bash', str(ROOT / 'bin' / 'streamer-squeezelite')], capture_output=True, text=True,
                            env={**self.env, 'STREAMER_SQUEEZELITE_DRYRUN': '1'})
         self.assertNotIn(' -s ', w.stdout)
-        self.assertIn('-n ClairesStreamer', w.stdout)
+        self.assertIn('-n BPi-M2U-Streamer', w.stdout)
         self.assertIn('-C 10', w.stdout)
 
     def test_wrapper_resamples_to_dmix_rate_in_shared_mode(self):
@@ -769,6 +770,26 @@ class ConfigTest(unittest.TestCase):
         unit = (ROOT / 'systemd' / 'soloist.service').read_text()
         self.assertIn('EnvironmentFile=-/etc/default/streamer-player', unit)
         self.assertIn('-n ${PLAYER_NAME}', unit)
+
+    def test_player_name_from_installed_unit(self):
+        # No name file yet: the name in the soloist unit still installed from an older
+        # version survives the update; with no unit at all the default applies.
+        m = self.module()
+        self.assertEqual(m.player_name(), 'BPi-M2U-Streamer')
+        unit = self.tmp / 'soloist.service'
+        unit.write_text('[Service]\nExecStart=/usr/local/bin/soloist -n HandSet -D /var/lib/soloist\n')
+        self.assertEqual(m.player_name(), 'HandSet')
+        unit.write_text('[Service]\nEnvironment=SOLOIST_NAME=UnitName\n'
+                        'ExecStart=/usr/local/bin/soloist -n ${SOLOIST_NAME} -D /var/lib/soloist\n')
+        self.assertEqual(m.player_name(), 'UnitName')
+        dropin = self.tmp / 'soloist.service.d'
+        dropin.mkdir()
+        (dropin / '50-name.conf').write_text('[Service]\nEnvironment=SOLOIST_NAME=DropIn\n')
+        self.assertEqual(m.player_name(), 'DropIn')
+        self.assertIn('created: DropIn', m.player_init())
+        # The name files still win over the unit.
+        (self.tmp / 'streamer-player').write_text('PLAYER_NAME="FromFile"\n')
+        self.assertEqual(m.player_name(), 'FromFile')
 
     def test_status_from_state_file(self):
         (self.tmp / 'lms.json').write_text(json.dumps({'updated': time.time(), 'state': 'play', 'title': 'T',

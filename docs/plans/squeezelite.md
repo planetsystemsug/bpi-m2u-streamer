@@ -149,6 +149,6 @@ old unit name as an alias/transition):
 - Should LMS also get auto-resume after Spotify?
 
 ## Answers from the user (2026-11-29, after the build)
-- Player name: **one shared name** for Spotify and LMS, configurable in the web UI. Implemented as `PLAYER_NAME` in `/etc/default/streamer-player` (default `ClairesStreamer`), read by `soloist.service` and `streamer-squeezelite`; web UI: System, Player name. `SL_NAME` is gone.
+- Player name: **one shared name** for Spotify and LMS, configurable in the web UI. Implemented as `PLAYER_NAME` in `/etc/default/streamer-player` (default `ClairesStreamer`), read by `soloist.service` and `streamer-squeezelite`; web UI: System, Player name. `SL_NAME` is gone. (2026-12-05: the default is now `BPi-M2U-Streamer`; a box keeps the name it already has.)
 - LMS auto-resume: **off** (default kept, checkbox under Advanced).
 - "Last one started wins" also when LMS is started from another room: **yes**.

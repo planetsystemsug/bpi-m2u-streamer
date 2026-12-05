@@ -1760,13 +1760,38 @@ def room_signal_upload(data, name):
 
 # --- player name (shared by Soloist and squeezelite) -------------------------------
 
-PLAYER_NAME_DEFAULT = 'ClairesStreamer'
+PLAYER_NAME_DEFAULT = 'BPi-M2U-Streamer'
 PLAYER_NAME_RE = r'[A-Za-z0-9_-]{1,40}'
+# The soloist unit installed before an update (read only while no name file exists, so
+# that a name set in an older unit survives the update instead of the new default).
+SOLOIST_UNIT = Path(os.environ.get('STREAMER_SOLOIST_UNIT', '/etc/systemd/system/soloist.service'))
+
+
+def _unit_player_name():
+    """The name an installed (older) soloist unit gives: Environment=SOLOIST_NAME=/PLAYER_NAME=
+    in the unit or its drop-ins, else a literal "-n NAME" on ExecStart."""
+    texts = []
+    for p in [SOLOIST_UNIT, *sorted(SOLOIST_UNIT.with_name(SOLOIST_UNIT.name + '.d').glob('*.conf'))]:
+        try:
+            texts.append(p.read_text())
+        except OSError:
+            pass
+    name = None
+    for text in texts:                       # later files (drop-ins) win, as in systemd
+        for m in re.finditer(r'^Environment="?(?:SOLOIST_NAME|PLAYER_NAME)=([^"\s]+)', text, re.M):
+            name = m.group(1)
+    if name is None:
+        for text in texts:
+            m = re.search(r'^ExecStart=\S*soloist\b.*?\s-n\s+([^\s$]+)', text, re.M)
+            if m:
+                name = m.group(1)
+    return name if name and re.fullmatch(PLAYER_NAME_RE, name) else None
 
 
 def player_name():
     """PLAYER_NAME from /etc/default/streamer-player; before that file exists, the
-    old Soloist-only SOLOIST_NAME (migration), else the default."""
+    old Soloist-only SOLOIST_NAME, then the name in the installed soloist unit
+    (migration), else the default."""
     for path, key in ((PLAYER_FILE, 'PLAYER_NAME'), (SOLOIST_NAME_FILE, 'SOLOIST_NAME')):
         try:
             m = re.search(rf'^{key}=(\S+)', path.read_text(), re.M)
@@ -1774,7 +1799,7 @@ def player_name():
                 return m.group(1).strip('"\'')
         except OSError:
             pass
-    return PLAYER_NAME_DEFAULT
+    return _unit_player_name() or PLAYER_NAME_DEFAULT
 
 
 def write_player_file(name):

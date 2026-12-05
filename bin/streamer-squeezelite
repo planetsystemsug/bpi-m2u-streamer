@@ -14,7 +14,7 @@ AUDIO_DEFAULTS="${STREAMER_AUDIO_DEFAULTS:-/etc/default/streamer-audio}"
 PLAYER_ENV="${STREAMER_PLAYER_ENV:-/etc/default/streamer-player}"
 AUDIO_MARKER="${STREAMER_AUDIO_MARKER:-/run/streamer-audio-active}"
 
-PLAYER_NAME="ClairesStreamer"   # shared with Soloist, see /etc/default/streamer-player
+PLAYER_NAME="BPi-M2U-Streamer"   # shared with Soloist, see /etc/default/streamer-player
 SL_SOUNDCARD="streamer_out"
 SL_MAC=""
 SB_SERVER_IP=""
@@ -54,7 +54,7 @@ derived_mac() {
 }
 [[ "$SL_MAC" =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]] || SL_MAC="$(derived_mac)"
 
-args=(-o "${SL_SOUNDCARD:-streamer_out}" -n "${PLAYER_NAME:-ClairesStreamer}" -m "$SL_MAC")
+args=(-o "${SL_SOUNDCARD:-streamer_out}" -n "${PLAYER_NAME:-BPi-M2U-Streamer}" -m "$SL_MAC")
 [[ "$SL_IDLE_CLOSE" =~ ^[0-9]+$ ]] && [ "$SL_IDLE_CLOSE" -gt 0 ] && args+=(-C "$SL_IDLE_CLOSE")
 [ -n "$SB_SERVER_IP" ] && args+=(-s "$SB_SERVER_IP")
 [ -n "$SL_BUFFER" ] && args+=(-b "$SL_BUFFER")
