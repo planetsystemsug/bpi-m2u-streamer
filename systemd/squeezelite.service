@@ -17,6 +17,11 @@ Group=audio
 ExecStart=/usr/local/bin/streamer-squeezelite
 Restart=on-failure
 RestartSec=5
+# A squeezelite that is playing when its card goes away (DAC switched off)
+# does not exit on SIGTERM and would hold the player restart in
+# streamer-audio-default.sh for the default 90 s. It keeps no state worth a
+# clean shutdown (LMS holds the playlist), so kill it after 5 s.
+TimeoutStopSec=5
 
 [Install]
 WantedBy=multi-user.target
