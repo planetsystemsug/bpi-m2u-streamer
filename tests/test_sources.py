@@ -901,6 +901,52 @@ class SwitchResumeTest(unittest.TestCase):
         self.assertEqual(e.arb.held, '')
         self.assertEqual(self.last(), 'mpd')
 
+    def test_held_lms_stays_paused_when_its_server_resumes_it(self):
+        e = self.env
+        e.set(lms='local-album')
+        e.tick()
+        self.restart('onboard', '1')                     # DAC switched off
+        e.set(lms='disconnected')                        # squeezelite restarting
+        e.tick()
+        self.assertEqual(e.commands(), [LMS_PAUSE])      # paused on the server at once
+        self.assertEqual(e.arb.held, 'lms')
+        e.set(lms='local-album')                         # LMS plays on after the reconnect
+        e.tick()
+        self.assertEqual(e.commands(), [LMS_PAUSE])      # not the user: paused again
+        self.assertEqual(e.arb.held, 'lms')
+        e.set(lms='paused')
+        e.arb.idle_since = time.monotonic() - 60
+        e.tick()
+        self.assertEqual(e.commands(), [])
+        self.assertEqual(self.last(), 'lms')             # still recorded
+        self.restart('1', 'onboard')                     # DAC back
+        e.tick()
+        self.assertEqual(e.commands(), [LMS_RESUME])
+        self.assertEqual(e.arb.held, '')
+
+    def test_held_lms_started_later_ends_the_wait(self):
+        e = self.env
+        e.set(lms='local-album')
+        e.tick()
+        self.restart('onboard', '1')
+        e.set(lms='paused')
+        e.tick()
+        e.arb.held_since -= e.mod.SERVER_RESUME_SECS + 1   # long after the switch: the user
+        e.set(lms='local-album')
+        e.tick()
+        self.assertEqual(e.commands(), [])
+        self.assertEqual(e.arb.held, '')
+
+    def test_held_mpd_gets_no_pause(self):
+        e = self.env
+        e.set(mpd='playing')
+        e.tick()
+        self.restart('onboard', '1')
+        e.set(mpd='paused')
+        e.tick()
+        self.assertEqual(e.commands(), [])               # MPD does not resume by itself
+        self.assertEqual(e.arb.held, 'mpd')
+
     def test_hold_gives_up(self):
         e = self.env
         e.set(spotify='playing')
