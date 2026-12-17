@@ -178,6 +178,48 @@ class ArbiterTest(unittest.TestCase):
         e.tick()
         self.assertEqual(e.commands(), [MPD_PLAY])
 
+    # MPD without its music library: "playing" at 0:00, skipping from track to track.
+    def test_stalled_mpd_does_not_pause_lms(self):
+        e = self.env
+        e.set(lms='local-album')
+        e.tick()
+        for mpd in ('stalled', 'paused', 'stalled'):
+            e.set(mpd=mpd, lms='local-album')
+            playing = e.tick()
+            self.assertFalse(playing['mpd'])
+            self.assertEqual(e.commands(), [])
+        e.set(mpd='playing', lms='local-album')       # the disk is there after all: MPD wins
+        e.tick()
+        self.assertEqual(e.commands(), [LMS_PAUSE])
+
+    def test_stalled_mpd_is_stopped_when_lms_starts(self):
+        e = self.env
+        e.set(mpd='stalled')
+        e.tick()
+        self.assertEqual(e.commands(), [])
+        e.set(mpd='stalled', lms='local-album')
+        e.tick()
+        self.assertEqual(e.commands(), ['mpc -q stop'])
+        self.assertEqual(e.flag_names(), [])          # nothing to resume later
+
+    def test_mpd_track_change_is_not_a_stall(self):
+        e = self.env
+        e.set(mpd='playing')
+        e.tick()
+        e.set(mpd='stalled')
+        self.assertTrue(e.tick()['mpd'])
+        e.set(mpd='playing')
+        e.tick()
+        self.assertFalse(any('started' in l for l in e.logs), e.logs)
+        e.mod.MPD_STALL_SECS = -1                     # 0:00 for too long: the disk went away
+        e.set(mpd='stalled')
+        self.assertFalse(e.tick()['mpd'])
+
+    def test_unreadable_file_is_not_a_device_error(self):
+        err = self.env.mod.is_device_error
+        self.assertFalse(err('Failed to decode "/m/a.flac"; Failed to open "/m/a.flac": No such device'))
+        self.assertTrue(err('Failed to open "DAC" (alsa); snd_pcm_open() failed: Device or resource busy'))
+
     def test_manual_restart_drops_flag(self):
         e = self.env
         self.switch('mpd', 'spotify', MPD_PAUSE)

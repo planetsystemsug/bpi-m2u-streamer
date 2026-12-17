@@ -95,6 +95,7 @@ MACHINE_ID = os.environ.get('STREAMER_MACHINE_ID_FILE', '/etc/machine-id')
 PREEMPT = os.environ.get('STREAMER_SOURCE_PREEMPT', 'pause')
 SOLOIST_DATA = '/var/lib/soloist'
 POLL_SECS = 2.0
+MPD_STALL_SECS = 5.0       # a playing MPD may sit at 0:00 this long (track change)
 CMD_GAP = 4.0              # do not repeat a command to the same source within this time
 REFRESH_SECS = 30.0        # rewrite play/pause state files at least this often
 LMS_DISCOVERY_PORT = 3483
@@ -215,6 +216,8 @@ def mpd_command(*cmds):
 
 def is_device_error(err):
     e = (err or '').lower()
+    if e.startswith('failed to decode'):      # a music file, not the DAC
+        return False
     return 'busy' in e or 'failed to open' in e
 
 
@@ -347,6 +350,13 @@ class Source:
     def stop(self):
         self.pause()
 
+    def stalled(self):
+        """Was told to play but no sound comes (yet): does not count as playing."""
+        return False
+
+    def abandon(self):
+        """Give up a stalled start because another source was started."""
+
     def holds_device(self):
         """Exclusive mode: keeps the DAC open although it is not playing (paused MPD)."""
         return False
@@ -374,6 +384,8 @@ class Mpd(Source):
         self.state = 'stop'
         self.error = ''
         self.up = False
+        self.sounding = False      # state is "play" and the position moves
+        self.moved = 0.0           # when it was last seen past 0:00
         self.resume_file = os.path.join(flag_dir or FLAG_DIR, 'mpd-resume.json')
 
     def poll(self):
@@ -393,9 +405,29 @@ class Mpd(Source):
             self.state = 'pause'
         else:
             self.state = 'stop'
+        # With the music library missing MPD reports "playing" at 0:00, without an
+        # error, while it skips from track to track (5 s each), and a pause only
+        # lasts until the next track. So it counts as playing once the position
+        # moves; a short 0:00 after that is a normal track change.
+        now = time.monotonic()
+        pos = re.search(r'^\[playing\].*?\s([\d:]+)/', out, re.M)
+        if self.state != 'play':
+            self.sounding = False
+        elif pos is None or pos.group(1).strip('0:'):
+            self.sounding, self.moved = True, now
+        elif now - self.moved > MPD_STALL_SECS:
+            self.sounding = False
 
     def playing(self):
-        return self.state == 'play'
+        return self.state == 'play' and self.sounding
+
+    def stalled(self):
+        return self.state == 'play' and not self.sounding
+
+    def abandon(self):
+        # Not stop(): there is no position worth saving. Not pause(): see poll().
+        run(['mpc', '-q', 'stop'])
+        self.state = 'stop'
 
     def ended(self):
         return self.state == 'stop'
@@ -1067,6 +1099,10 @@ class Arbiter:
                 for victim, _, path in self.flags():
                     if victim == s.name:
                         self.drop(path)       # the user started it again by hand
+                for o in self.sources:
+                    if o is not s and o.stalled():
+                        log(f'{o.name}: stop (no sound yet; {s.name} started)')
+                        o.abandon()
                 if excl:
                     # A paused player keeps the DAC open: stop it (no auto-resume).
                     for o in self.sources:
